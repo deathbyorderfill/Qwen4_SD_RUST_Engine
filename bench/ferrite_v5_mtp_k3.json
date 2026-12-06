@@ -1,0 +1,85 @@
+{
+  "config": {
+    "base": "http://127.0.0.1:30000",
+    "model": "qwen4",
+    "contexts": [
+      1024
+    ],
+    "tasks": [
+      "coding",
+      "prose",
+      "editing"
+    ],
+    "max_tokens": 512,
+    "thinking": false,
+    "concurrency": [
+      4,
+      8
+    ],
+    "out": "/home/serverdestroyers/ferrite-qwen4/bench/ferrite_v5_mtp_k3.json"
+  },
+  "chars_per_token": 4.087241625089095,
+  "runs": [
+    {
+      "prompt_tokens": 188,
+      "completion_tokens": 512,
+      "ttft_s": 0.117,
+      "decode_s": 5.741,
+      "total_s": 5.857,
+      "prefill_tps": 1613.4,
+      "decode_tps": 89.0,
+      "e2e_tps": 87.4,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2013 Thread-safe, sharded LRU + TTL cache with single-flight deduplication.\"\"\"  from __future__ import annotations  import threading ",
+      "target_ctx": 1024,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 147,
+      "completion_tokens": 512,
+      "ttft_s": 0.102,
+      "decode_s": 7.408,
+      "total_s": 7.51,
+      "prefill_tps": 1447.6,
+      "decode_tps": 69.0,
+      "e2e_tps": 68.2,
+      "finish_reason": "length",
+      "preview": "# Hybrid Attention Architectures for Long-Context Software Engineering Agents: A Deployment Perspective  ## The Memory Wall Meets the Codebase  When a software ",
+      "target_ctx": 1024,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 736,
+      "completion_tokens": 512,
+      "ttft_s": 0.29,
+      "decode_s": 5.784,
+      "total_s": 6.074,
+      "prefill_tps": 2536.0,
+      "decode_tps": 88.3,
+      "e2e_tps": 84.3,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\"  import heapq import random import threading import time from dataclasses i",
+      "target_ctx": 1024,
+      "task": "editing",
+      "status": "ok"
+    }
+  ],
+  "concurrency": [
+    {
+      "concurrency": 4,
+      "wall_s": 12.07,
+      "total_out_tokens": 2048,
+      "agg_out_tps": 169.7,
+      "per_stream_decode_tps": 49.9
+    },
+    {
+      "concurrency": 8,
+      "wall_s": 18.27,
+      "total_out_tokens": 4096,
+      "agg_out_tps": 224.2,
+      "per_stream_decode_tps": 36.7
+    }
+  ]
+}

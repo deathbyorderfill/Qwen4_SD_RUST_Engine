@@ -1,0 +1,13 @@
+[package]
+name = "ferrite-qwen4"
+version = "0.0.1"
+edition = "2021"
+build = "build.rs"
+
+# std only: no dependencies (user rule: no third-party code)
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = 1
+panic = "abort"

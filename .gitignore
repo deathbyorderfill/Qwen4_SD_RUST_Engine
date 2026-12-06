@@ -1,0 +1,18 @@
+/target/
+*.log
+*.swp
+.DS_Store
+
+# Keep repo focused on base-model v5 release; ignore intermediate v2/v3/v4 scratch runs
+bench/ferrite_v2_*
+bench/ferrite_v3_*
+bench/ferrite_v4_*
+bench/ferrite_vs_sglang_spark.png
+bench/v4_long_probe*.json
+bench/gsm8k_150_dense_fp4.json
+bench/gsm8k_150_mx8.json
+bench/gsm8k_150_v2.json
+bench/gsm8k_150_v3_c2.json
+bench/gsm8k_150_v4.json
+bench/plot_benchmark.py
+bench/ref/
