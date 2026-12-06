@@ -111,7 +111,7 @@ r1_labels = [
     "8 streams\n(per stream)",
 ]
 r1_sgl = [109.5, 120.1, 48.4, 82.0, 70.6, 52.0, 63.1, 44.7]
-r1_fer = [150.5, 174.3, 75.7, 140.0, 113.7, 89.9, 72.2, 48.7]
+r1_fer = [158.2, 174.3, 78.7, 140.0, 113.7, 89.9, 72.5, 51.9]
 draw_grouped(ax1, r1_labels, r1_sgl, r1_fer, width=0.33, gap=0.05, right_hatch_idx=[6, 7], ylim=(0, 205))
 style_ax(ax1, "Decode throughput on Base Qwen4 (tokens/s, speculative decoding on — PLD + adaptive DFlash2 B=8)", ylabel="decode tok/s", ylim=(0, 205))
 ax1.set_yticks([0, 40, 80, 120, 160, 200])
@@ -138,9 +138,9 @@ r2l_labels = [
     "8 streams\n(aggregate)",
 ]
 r2l_sgl = [105.8, 113.0, 47.7, 32.9, 177.1, 283.6]
-r2l_fer = [146.1, 162.4, 74.7, 41.1, 272.5, 373.8]
-draw_grouped(ax2l, r2l_labels, r2l_sgl, r2l_fer, width=0.34, gap=0.05, ylim=(0, 445))
-style_ax(ax2l, "Workload e2e & multi-stream aggregate on Base (tok/s)", ylabel="tok/s", ylim=(0, 445))
+r2l_fer = [153.0, 162.4, 77.6, 41.1, 290.0, 415.2]
+draw_grouped(ax2l, r2l_labels, r2l_sgl, r2l_fer, width=0.34, gap=0.05, ylim=(0, 485))
+style_ax(ax2l, "Workload e2e & multi-stream aggregate on Base (tok/s)", ylabel="tok/s", ylim=(0, 485))
 ax2l.set_yticks([0, 100, 200, 300, 400])
 
 ax2r = fig.add_subplot(row2[1])

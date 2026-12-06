@@ -358,6 +358,7 @@ impl DFlash2 {
         &mut self,
         reqs: &[(usize, usize, u32, f32, bool)],
         uniforms: &[f32],
+        bsz_req: usize,
         embed_ptr: u64,
         lm_head: (usize, u64, u64, f32),
         tc: &Tc,
@@ -366,7 +367,7 @@ impl DFlash2 {
     ) -> R<Vec<(Vec<u32>, Vec<[u32; DF_TOPK]>, Vec<[f32; DF_TOPK]>)>> {
         let bs = reqs.len();
         if bs == 0 { return Ok(vec![]); }
-        let bsz = self.block_size;
+        let bsz = bsz_req.clamp(2, self.block_size);
         let npred = bsz - 1;
         let m = bs * bsz;
         let n_pred_tot = bs * npred;

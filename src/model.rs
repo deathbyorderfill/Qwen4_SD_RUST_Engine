@@ -1387,14 +1387,14 @@ impl Model {
         cuda::set_pdl_paused(false);
         r
     }
-    pub fn dflash_draft(&mut self, reqs: &[(usize, usize, u32, f32, bool)], uniforms: &[f32]) -> R<Vec<(Vec<u32>, Vec<[u32; crate::dflash::DF_TOPK]>, Vec<[f32; crate::dflash::DF_TOPK]>)>> {
+    pub fn dflash_draft(&mut self, reqs: &[(usize, usize, u32, f32, bool)], uniforms: &[f32], bsz_req: usize) -> R<Vec<(Vec<u32>, Vec<[u32; crate::dflash::DF_TOPK]>, Vec<[f32; crate::dflash::DF_TOPK]>)>> {
         let df = self.dflash.as_mut().ok_or("dflash not loaded")?;
         let bt = self.bat.as_ref().ok_or("batch not enabled")?;
         let tc = bt.tc.as_ref().ok_or("dflash requires FERRITE_TC=1")?;
         let lm_use = self.lm_head_fp4.as_ref().unwrap_or(&self.lm_head);
         let lm = (lm_use.fmt, lm_use.w, lm_use.sc, lm_use.ws2);
         cuda::set_pdl_paused(true);
-        let r = df.draft_blocks(reqs, uniforms, self.embed, lm, tc, bt.b.skp.ptr, &self.s);
+        let r = df.draft_blocks(reqs, uniforms, bsz_req, self.embed, lm, tc, bt.b.skp.ptr, &self.s);
         cuda::set_pdl_paused(false);
         r
     }
@@ -1852,7 +1852,7 @@ pub fn test_dflash(view: &str, oracle_path: &str) -> R<()> {
         let t_all = Instant::now();
         while gen.len() < max_gen && last_tok != 248046 && last_tok != 248044 {
             let td = Instant::now();
-            let df_out = m.dflash_draft(&[(0, pos, last_tok, 0.0, true)], &[])?;
+            let df_out = m.dflash_draft(&[(0, pos, last_tok, 0.0, true)], &[], m.dflash_block_size())?;
             t_draft += td.elapsed().as_secs_f64();
             let mut drafts = df_out[0].0.clone();
             let room = max_gen.saturating_sub(gen.len() + 1);

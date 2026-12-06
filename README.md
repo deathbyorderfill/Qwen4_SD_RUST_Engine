@@ -15,9 +15,9 @@ All numbers are measured end-to-end over HTTP on the exact same base checkpoint 
 | Benchmark | SGLang (`combo_b6`) | **Ferrite-Qwen4 v6** | Speedup |
 |---|---:|---:|---:|
 | **Cold Boot Time** | 320.0 s | **13.1 s** | **`24.4×`** |
-| **`1k` coding decode** (512 out) | 109.5 tok/s | **150.5 tok/s** | **`1.37×`** |
+| **`1k` coding decode** (512 out) | 109.5 tok/s | **158.2 tok/s** | **`1.44×`** |
 | **`1k` editing decode** (512 out, PLD+DF) | 120.1 tok/s | **174.3 tok/s** | **`1.45×`** |
-| **`1k` prose decode** (512 out) | 48.4 tok/s | **75.7 tok/s** | **`1.56×`** |
+| **`1k` prose decode** (512 out) | 48.4 tok/s | **78.7 tok/s** | **`1.63×`** |
 | **`coding e2e`** (`think=off` / `think=low`) | 82.0 / 70.6 tok/s | **140.0 / 113.7 tok/s** | **`1.71×` / `1.61×`** |
 | **`prose e2e`** (`think=off`) | 52.0 tok/s | **89.9 tok/s** | **`1.73×`** |
 | **`128k` coding decode** | 103.1 tok/s | **152.9 tok/s** | **`1.48×`** |
@@ -29,8 +29,8 @@ All numbers are measured end-to-end over HTTP on the exact same base checkpoint 
 | **`5.2k` prefill** (`long_qsa`) | 3,646 tok/s | **4,160 tok/s** | **`1.14×`** |
 | **`128k` prefill** | 3,848 tok/s (`33.5 s`) | **4,015 tok/s** (`32.4 s`) | **`1.04×`** |
 | **`261k` prefill** | 3,523 tok/s (`74.2 s`) | **3,814 tok/s** (`68.4 s`) | **`1.08×`** |
-| **`4-stream` aggregate** | 177.1 tok/s | **272.5 tok/s** (`72.2/req`) | **`1.54×`** |
-| **`8-stream` aggregate** | 283.6 tok/s | **373.8 tok/s** (`48.7/req`) | **`1.32×`** |
+| **`4-stream` aggregate** | 177.1 tok/s | **290.0 tok/s** (`72.5/req`) | **`1.64×`** |
+| **`8-stream` aggregate** | 283.6 tok/s | **415.2 tok/s** (`51.9/req`) | **`1.46×`** |
 | **GSM8K-150 (greedy, 0 err)** | 98.7% (NVFP4 ref 97.3%) | **98.7% (148/150)** | Match |
 | **258k Needle-in-a-Haystack** | — | **PASS** (`257,477` tok @ `3,781 tok/s`) | PASS |
 

@@ -498,11 +498,11 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             m.finish_commit();
         }
         if use_df {
-            let bsz = m.dflash_block_size();
+            let live_after = (0..nslot).filter(|&si| slots[si].as_ref().map(|q| q.next >= q.job.r.prompt.len()).unwrap_or(false)).count().max(1);
+            let bsz = if adaptive_df && live_after >= 2 { m.dflash_block_size().min(6) } else { m.dflash_block_size() };
             let npred = bsz - 1;
             let mut df_reqs = vec![];
             let mut unifs = vec![];
-            let live_after = (0..nslot).filter(|&si| slots[si].as_ref().map(|q| q.next >= q.job.r.prompt.len()).unwrap_or(false)).count().max(1);
             let pld_budget = pld_k.min((spec_rows / live_after).saturating_sub(1));
             for si in 0..nslot {
                 if let Some(q) = slots[si].as_mut() {
@@ -524,7 +524,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 }
             }
             if !df_reqs.is_empty() {
-                let out = m.dflash_draft(&df_reqs, &unifs)?;
+                let out = m.dflash_draft(&df_reqs, &unifs, bsz)?;
                 for ((si, _, _, _, _), (dt, dc, dq)) in df_reqs.into_iter().zip(out) {
                     if let Some(q) = slots[si].as_mut() {
                         q.drafts = dt;
