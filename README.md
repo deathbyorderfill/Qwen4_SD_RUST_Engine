@@ -84,6 +84,44 @@ curl http://127.0.0.1:30000/v1/chat/completions \
   }'
 ```
 
+## Using Native MTP & Hidden State Mixing (HSM)
+
+**Hidden State Mixing (HSM, arXiv:2611.34092)** is a weight-level training technique that improves multi-step acceptance of Qwen4's built-in Multi-Token Prediction (`mtp.*`, 31 tensors / 858.6M params) head without changing the inference architecture. Because HSM modifies only the `mtp.*` weights inside the checkpoint, **`ferrite-qwen4` supports any base or HSM-boosted Qwen4 MTP checkpoint out of the box** — no separate DFlash2 drafter download required.
+
+### Launch with Native MTP / HSM Checkpoint
+
+Point `FERRITE_MODEL` to either the base `Qwen4-35B-A3B-NVFP4` directory or your HSM-boosted checkpoint directory (where the `mtp.*` tensors have been updated) and set `FERRITE_SPEC=mtp`:
+
+```bash
+FERRITE_MODEL="$HOME/models/Qwen4-35B-A3B-NVFP4-MTP-HSM" \
+FERRITE_SPEC=mtp \
+FERRITE_SPEC_K=3 \
+FERRITE_MTP_CONF=0.6 \
+FERRITE_MTP_FP4=1 \
+FERRITE_MTP_COMPACT=1 \
+./scripts/deploy.sh
+```
+
+| Environment Variable | Default | Description |
+|---|---:|---|
+| `FERRITE_SPEC` | `dflash2` | Set to `mtp` to use the checkpoint's built-in `mtp.*` head (base or HSM-trained) instead of DFlash2. |
+| `FERRITE_SPEC_K` | `6` | Maximum autoregressive MTP draft depth per round (recommended: `3` for HSM / native MTP). |
+| `FERRITE_MTP_CONF` | `0.6` | Confidence threshold for chaining additional MTP draft steps (`j = 1..k-1`). |
+| `FERRITE_MTP_FP4` | `1` | Load-time NVFP4 requantization of the 256 BF16 MTP routed experts (fast CUDA-graphed MTP MoE). |
+| `FERRITE_MTP_COMPACT` | `1` | Compacts non-logit MTP rows before attention/MoE for lower draft overhead. |
+
+### HSM / Native MTP vs DFlash2 Throughput (1k Context, One DGX Spark)
+
+`ferrite-qwen4` runs native MTP **`1.35×–1.56×` faster than SGLang HSM-MTP**, while **DFlash2 remains the fastest overall option** because it drafts an entire 7-token block in one parallel pass rather than chaining `k` sequential MTP steps:
+
+| Speculative Backend | `1k` coding | `1k` prose | `1k` editing | `4-stream` agg | `8-stream` agg |
+|---|---:|---:|---:|---:|---:|
+| SGLang HSM-MTP (`k=3`) | 62.4 tok/s | 44.3 tok/s | 65.5 tok/s | 143.0 tok/s | 222.3 tok/s |
+| **Ferrite Native MTP (`k=3`)** | **89.0 tok/s** (`1.43×`) | **69.0 tok/s** (`1.56×`) | **88.3 tok/s** (`1.35×`) | **169.7 tok/s** | **224.2 tok/s** |
+| **Ferrite DFlash2 (`B=8` adaptive, default)** | **158.2 tok/s** | **78.7 tok/s** | **174.3 tok/s** | **290.0 tok/s** | **415.2 tok/s** |
+
+> **When to choose which:** Use **`FERRITE_SPEC=dflash2`** (default) for maximum throughput across 1k–262k contexts and temperature sampling (exact rejection sampling). Use **`FERRITE_SPEC=mtp`** with an HSM-trained checkpoint when you want a self-contained single-checkpoint greedy deployment with no external drafter model.
+
 ## Verification & Benchmarks
 
 ```bash
