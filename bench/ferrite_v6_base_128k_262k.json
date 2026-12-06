@@ -1,0 +1,177 @@
+{
+  "config": {
+    "base": "http://127.0.0.1:30000",
+    "model": "qwen4",
+    "contexts": [
+      1024,
+      131072,
+      262144
+    ],
+    "tasks": [
+      "coding",
+      "prose",
+      "editing"
+    ],
+    "max_tokens": 512,
+    "thinking": false,
+    "concurrency": [
+      4,
+      8
+    ],
+    "out": "bench/ferrite_v6_base_128k_262k.json"
+  },
+  "chars_per_token": 4.087241625089095,
+  "runs": [
+    {
+      "prompt_tokens": 188,
+      "completion_tokens": 512,
+      "ttft_s": 0.11,
+      "decode_s": 3.395,
+      "total_s": 3.505,
+      "prefill_tps": 1714.3,
+      "decode_tps": 150.5,
+      "e2e_tps": 146.1,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2013 Thread-safe, sharded LRU + TTL cache with single-flight deduplication.\"\"\"  from __future__ import annotations  import threading ",
+      "target_ctx": 1024,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 147,
+      "completion_tokens": 512,
+      "ttft_s": 0.1,
+      "decode_s": 6.751,
+      "total_s": 6.851,
+      "prefill_tps": 1474.1,
+      "decode_tps": 75.7,
+      "e2e_tps": 74.7,
+      "finish_reason": "length",
+      "preview": "# The Memory Wall and the Way Through: Hybrid Attention Architectures for Long-Context Software Engineering Agents  ## The Decode Bottleneck Nobody Can Optimize",
+      "target_ctx": 1024,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 736,
+      "completion_tokens": 512,
+      "ttft_s": 0.22,
+      "decode_s": 2.933,
+      "total_s": 3.153,
+      "prefill_tps": 3342.3,
+      "decode_tps": 174.3,
+      "e2e_tps": 162.4,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\"  import heapq import random import threading import time from dataclasses i",
+      "target_ctx": 1024,
+      "task": "editing",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 129945,
+      "completion_tokens": 512,
+      "ttft_s": 32.369,
+      "decode_s": 3.343,
+      "total_s": 35.712,
+      "prefill_tps": 4014.5,
+      "decode_tps": 152.9,
+      "e2e_tps": 14.3,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2013 Thread-safe, sharded LRU + TTL cache with single-flight dedup.\"\"\"  from __future__ import annotations  import threading import t",
+      "target_ctx": 131072,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 130626,
+      "completion_tokens": 512,
+      "ttft_s": 32.714,
+      "decode_s": 7.248,
+      "total_s": 39.962,
+      "prefill_tps": 3993.0,
+      "decode_tps": 70.5,
+      "e2e_tps": 12.8,
+      "finish_reason": "length",
+      "preview": "# Hybrid Attention Architectures for Long-Context Code Agents: A Systems Perspective  ## The Memory Wall Meets the Code Agent  Modern software engineering agent",
+      "target_ctx": 131072,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 129881,
+      "completion_tokens": 512,
+      "ttft_s": 32.688,
+      "decode_s": 3.024,
+      "total_s": 35.711,
+      "prefill_tps": 3973.4,
+      "decode_tps": 169.0,
+      "e2e_tps": 14.3,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\" import heapq import itertools import threading import time from dataclasses",
+      "target_ctx": 131072,
+      "task": "editing",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 261018,
+      "completion_tokens": 512,
+      "ttft_s": 68.439,
+      "decode_s": 3.761,
+      "total_s": 72.2,
+      "prefill_tps": 3813.9,
+      "decode_tps": 135.9,
+      "e2e_tps": 7.1,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2013 Thread-safe, sharded LRU + TTL cache with single-flight dedup.  Features -------- * Configurable shard count, per-shard capacity",
+      "target_ctx": 262144,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 262197,
+      "completion_tokens": 512,
+      "ttft_s": 68.974,
+      "decode_s": 6.034,
+      "total_s": 75.008,
+      "prefill_tps": 3801.4,
+      "decode_tps": 84.7,
+      "e2e_tps": 6.8,
+      "finish_reason": "length",
+      "preview": "The task at the very end is:  Write a detailed, original technical essay (~700 words) comparing hybrid linear-attention plus sparse full-attention transformer a",
+      "target_ctx": 262144,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 261619,
+      "completion_tokens": 512,
+      "ttft_s": 68.859,
+      "decode_s": 3.224,
+      "total_s": 72.084,
+      "prefill_tps": 3799.3,
+      "decode_tps": 158.5,
+      "e2e_tps": 7.1,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\" import heapq import itertools import threading import time from dataclasses",
+      "target_ctx": 262144,
+      "task": "editing",
+      "status": "ok"
+    }
+  ],
+  "concurrency": [
+    {
+      "concurrency": 4,
+      "wall_s": 10.42,
+      "total_out_tokens": 2048,
+      "agg_out_tps": 196.5,
+      "per_stream_decode_tps": 72.2
+    },
+    {
+      "concurrency": 8,
+      "wall_s": 17.24,
+      "total_out_tokens": 4096,
+      "agg_out_tps": 237.5,
+      "per_stream_decode_tps": 48.7
+    }
+  ]
+}

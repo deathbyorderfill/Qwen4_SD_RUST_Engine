@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch ferrite-qwen4 v5 serving base RadixArk/Qwen4-35B-A3B-NVFP4 + DFlash2 on DGX Spark GB10 (sm_121a).
+# Launch ferrite-qwen4 v6 serving base RadixArk/Qwen4-35B-A3B-NVFP4 + DFlash2 on DGX Spark GB10 (sm_121a).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +14,8 @@ fi
 export FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
 export FERRITE_DFLASH_DIR="${FERRITE_DFLASH_DIR:-$HOME/models/Qwen4-35B-A3B-Dflash2}"
 export FERRITE_SPEC="${FERRITE_SPEC:-dflash2}"
-export FERRITE_DF_BLOCK="${FERRITE_DF_BLOCK:-6}"
+export FERRITE_DF_BLOCK="${FERRITE_DF_BLOCK:-8}"
+export FERRITE_DF_ADAPTIVE="${FERRITE_DF_ADAPTIVE:-1}"
 export FERRITE_PLD="${FERRITE_PLD:-1}"
 
 # Selective mixed precision (verified 98.7% GSM8K-150 & 258k Needle PASS):

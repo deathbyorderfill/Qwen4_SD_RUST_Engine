@@ -129,6 +129,8 @@ pub struct Model {
     embed: u64,
     fin: Hc,
     lm_head: Lin,
+    lm_head_fp4: Option<Lin>,
+    head_margin: f32,
     inv_freq: DBuf,
     pub bat: Option<Batch>,
     mtp: Option<Mtp>,
@@ -166,11 +168,11 @@ struct LayerSlots {
 }
 pub struct Bb {
     h: DBuf, normed: DBuf, dn: DBuf, act256: DBuf, inj_a: DBuf, inj_m: DBuf, up: DBuf, mixed: DBuf,
-    p_qkv: DBuf, z: DBuf, ba: DBuf, gact: DBuf, gout: DBuf, branch: DBuf, branch_b: DBuf,
+    p_qkv: DBuf, z: DBuf, ba: DBuf, gact: DBuf, gout: DBuf, branch: DBuf, sd_out: DBuf,
     qg: DBuf, kf: DBuf, vf: DBuf, qout: DBuf, gated: DBuf,
     rlog: DBuf, slog: DBuf, gu_out: DBuf, eact: DBuf, dn_out: DBuf, wts: DBuf, ids: DBuf, gu_tab: DBuf, dn_tab: DBuf,
     sgo: DBuf, suo: DBuf, sact: DBuf, emb: DBuf, keys: DBuf, vals: DBuf,
-    lmx: DBuf, pub logits: DBuf, amax: DBuf, meta: DBuf,
+    lmx: DBuf, pub logits: DBuf, amax: DBuf, margin: DBuf, meta: DBuf,
     iqk: DBuf, iq: DBuf, qkeys: DBuf, sel: DBuf, ncomp: DBuf,
     gbuf: DBuf, dbuf: DBuf, kbuf: DBuf, curb: DBuf, gbuf_p: DBuf, kbuf_p: DBuf, nrb: DBuf, cseg: DBuf, skp: DBuf,
     mhs: DBuf, men: DBuf, meo: DBuf, mhn: DBuf, mhsp: DBuf, gidx: DBuf, pmax: DBuf, pids: DBuf,
@@ -195,6 +197,11 @@ pub struct Batch {
     h_pids: Pinned,
     h_cseg: Pinned,
     h_amax: Pinned,
+    h_margin: Pinned,
+    last_nl: std::cell::Cell<usize>,
+    logits_fp4: std::cell::Cell<bool>,
+    head_calls: std::cell::Cell<u64>,
+    head_fallbacks: std::cell::Cell<u64>,
     h_tk_i: Pinned,
     h_tk_v: Pinned,
     h_wy_meta: Pinned,
@@ -242,6 +249,8 @@ impl Model {
         let dense_fp4 = env_bool("FERRITE_DENSE_FP4", false);
         let dense_mx8 = env_bool("FERRITE_DENSE_MX8", true);
         let head_mx8 = env_bool("FERRITE_HEAD_MX8", true);
+        let head_fp4 = env_bool("FERRITE_HEAD_FP4", false);
+        let head_margin = std::env::var("FERRITE_HEAD_MARGIN").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.2);
         let shared_fp4 = env_bool("FERRITE_SHARED_FP4", false) || dense_fp4;
         let fp4_out = env_bool("FERRITE_FP4_OUT", false) || dense_fp4;
         let fp4_z = env_bool("FERRITE_FP4_Z", false) || dense_fp4;
@@ -461,15 +470,16 @@ impl Model {
             eprintln!("ferrite: HC prep (mx8={hc_mx8}, perm={hc_perm}) in {:.2} s", t0.elapsed().as_secs_f64());
         }
         let lm_head = mk_lin("lm_head", head_mx8, false)?;
+        let lm_head_fp4 = if head_fp4 { Some(mk_lin("lm_head", false, true)?) } else { None };
         s.sync()?;
         let embed = p("model.language_model.embed_tokens.weight");
         let freed_temp = w.drop_temp();
         let inv_freq = DBuf::from_slice(&(0..32).map(|i| (1e7f64).powf(-(i as f64) / 32.0) as f32).collect::<Vec<f32>>())?;
-        if dense_mx8 || dense_fp4 || head_mx8 || shared_fp4 || hc_mx8 || fp4_out || fp4_z || fp4_qkv || fp4_attn {
-            eprintln!("ferrite: load-time quant dense_mx8={dense_mx8} fp4(out={fp4_out},z={fp4_z},qkv={fp4_qkv},attn={fp4_attn},sh={shared_fp4},edge_mx8={fp4_edge_mx8}) head_mx8={head_mx8} hc_mx8={hc_mx8} hc_perm={hc_perm} (freed {:.2} GiB dead BF16)", freed_temp as f64 / 1073741824.0);
+        if dense_mx8 || dense_fp4 || head_mx8 || head_fp4 || shared_fp4 || hc_mx8 || fp4_out || fp4_z || fp4_qkv || fp4_attn {
+            eprintln!("ferrite: load-time quant dense_mx8={dense_mx8} fp4(out={fp4_out},z={fp4_z},qkv={fp4_qkv},attn={fp4_attn},sh={shared_fp4},edge_mx8={fp4_edge_mx8}) head(mx8={head_mx8},fp4={head_fp4},margin={head_margin}) hc_mx8={hc_mx8} hc_perm={hc_perm} (freed {:.2} GiB dead BF16)", freed_temp as f64 / 1073741824.0);
         }
         eprintln!("ferrite: Model::load complete in {:.2} s (ple_gpu={ple_gpu}, mtp={want_mtp})", t_load.elapsed().as_secs_f64());
-        Ok(Model { _d: d, view: v, _w: w, s, layers, ple, embed, fin, lm_head, inv_freq, bat: None, mtp, dflash: None })
+        Ok(Model { _d: d, view: v, _w: w, s, layers, ple, embed, fin, lm_head, lm_head_fp4, head_margin, inv_freq, bat: None, mtp, dflash: None })
     }
 
     pub fn enable_batch(&mut self, nslot: usize, maxpos: usize, mmax: usize) -> R<()> {
@@ -539,16 +549,16 @@ impl Model {
         let b = Bb {
             h: z(mm * SD * 2)?, normed: z(mm * SD * 2)?, dn: z(mm * HC_DN * 4)?, act256: z(mm * HC_R * 2)?,
             inj_a: z(mm * 16)?, inj_m: z(mm * 16)?, up: z(mm * SD * 4)?, mixed: z(mm * D * 2)?,
-            p_qkv: z(mm * SD * 4)?, z: z(mm * GDN_VDIM * 4)?, ba: z(mm * GDN_BA * 4)?, gact: z(mm * SD * 2)?,
-            gout: z(mm * GDN_VDIM * 2)?, branch: z(mm * D * 4)?, branch_b: z(16)?,
-            qg: z(mm * ATTN_QG * 4)?, kf: z(mm * 512 * 4)?, vf: z(mm * 512 * 4)?,
+            p_qkv: z(mm * SD * 2)?, z: z(mm * GDN_VDIM * 2)?, ba: z(mm * GDN_BA * 4)?, gact: z(mm * SD * 2)?,
+            gout: z(mm * GDN_VDIM * 2)?, branch: z(mm * D * 2)?, sd_out: z(mm * D * 2)?,
+            qg: z(mm * ATTN_QG * 2)?, kf: z(mm * 512 * 4)?, vf: z(mm * 512 * 4)?,
             qout: z(mm * ATTN_QOUT * 2)?, gated: z(mm * ATTN_QOUT * 2)?,
             rlog: z(mm * MOE_NE * 4)?, slog: z(mm * 4)?, gu_out: z(mm * MOE_GU_TOT * 4)?,
             eact: z(mm * MOE_ACT_TOT * 2)?, dn_out: z(mm * MOE_NSLOTS * D * 4)?, wts: z(mm * MOE_NSLOTS * 4)?,
             ids: z(mm * MOE_TOPK * 4)?, gu_tab: z(16)?, dn_tab: z(16)?,
             sgo: z(mm * MOE_I * 4)?, suo: z(mm * MOE_I * 4)?, sact: z(mm * MOE_I * 2)?,
             emb: z(mm * D * 2)?, keys: z(mm * SD * 4)?, vals: z(mm * D * 4)?,
-            lmx: z(vcap * D * 2)?, logits: z(vcap * VOCAB * 4)?, amax: z(vcap * 4)?, meta: z(mm * 7 * 4 + 64)?,
+            lmx: z(vcap * D * 2)?, logits: z(vcap * VOCAB * 4)?, amax: z(vcap * 4)?, margin: z(vcap * 4)?, meta: z(mm * 7 * 4 + 64)?,
             iqk: z(mm * 640 * 4)?, iq: z(mm * 512 * 2)?, qkeys: z(qsa_b * (maxpos / 4) * 2)?, sel: z(mm * 512 * 4)?, ncomp: z(mm * 4)?,
             gbuf: z(NL * vcap * GDN_NV * 4)?, dbuf: z(NL * vcap * GDN_VDIM * 4)?, kbuf: z(NL * vcap * 2048 * 4)?,
             curb: z(NL * vcap * SD * 2)?, gbuf_p: z(mm * GDN_NV * 4)?, kbuf_p: z(mm * 2048 * 4)?,
@@ -609,6 +619,11 @@ impl Model {
             h_pids: Pinned::new(mm * 16 * 4 + 64)?,
             h_cseg: Pinned::new(vcap * 12 + 64)?,
             h_amax: Pinned::new(vcap * 4 + 64)?,
+            h_margin: Pinned::new(vcap * 4 + 64)?,
+            last_nl: std::cell::Cell::new(0),
+            logits_fp4: std::cell::Cell::new(false),
+            head_calls: std::cell::Cell::new(0),
+            head_fallbacks: std::cell::Cell::new(0),
             h_tk_i: Pinned::new(vcap * 64 * 4 + 64)?,
             h_tk_v: Pinned::new(vcap * 64 * 4 + 64)?,
             h_wy_meta: Pinned::new((wy_max_ch * 7 + nslot * 3 + 32) * 4)?,
@@ -629,7 +644,7 @@ impl Model {
         });
         if spec_env == "dflash2" {
             let dir = std::env::var("FERRITE_DFLASH_DIR").unwrap_or_else(|_| crate::dflash::default_dflash_dir());
-            let bsz = env_usize("FERRITE_DF_BLOCK", 6).clamp(2, 12);
+            let bsz = env_usize("FERRITE_DF_BLOCK", 8).clamp(2, 12);
             let lm_bf16 = self._w.ptr("lm_head.weight");
             self.dflash = Some(crate::dflash::DFlash2::load(&dir, nslot, maxpos, mmax, bsz, lm_bf16, &self.s)?);
         }
@@ -788,7 +803,7 @@ impl Model {
         Ok(())
     }
 
-    fn hc_read_b(&self, hc: &Hc, inj: u64, m: usize, skip_norm: bool) -> R<()> {
+    fn hc_read_b(&self, hc: &Hc, inj: u64, m: usize, skip_norm: bool, skip_inject: bool) -> R<()> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b; let mm = m as u32;
         let (h, nw, nr) = (b.h.ptr, hc.norm, b.normed.ptr);
         if !skip_norm {
@@ -796,12 +811,13 @@ impl Model {
             self.mark("hcr_norm")?;
         }
         let mx = match (&bt.tc, &hc.mx) { (Some(tc), Some(x)) => Some((tc, x)), _ => None };
+        let need_inj = hc.inject != 0 && !skip_inject;
         if let Some((tc, x)) = mx {
-            if hc.inject != 0 && m >= 64 {
+            if need_inj && m >= 64 {
                 tc.dense(crate::tc::MX8, x.0.ptr, x.1.ptr, 1.0, nr, SD, b.dn.ptr, HC_DN, HC_R, SD, m, 4 * bt.mmax, b.skp.ptr, &self.s)?;
                 let (iw, dn_p) = (hc.inject, b.dn.ptr);
                 launch(&bt.k.hc_inject, mm, 256, 0, &self.s, &mut args![iw, nr, dn_p])?;
-            } else if hc.inject != 0 {
+            } else if need_inj {
                 tc.multi_mix(&[
                     (crate::tc::MX8, x.0.ptr, x.1.ptr, 1.0, HC_R, b.dn.ptr, HC_DN),
                     (crate::tc::BF16, hc.inject, 0, 1.0, 4, b.dn.ptr + (HC_R * 4) as u64, HC_DN),
@@ -809,14 +825,14 @@ impl Model {
             } else {
                 tc.dense(crate::tc::MX8, x.0.ptr, x.1.ptr, 1.0, nr, SD, b.dn.ptr, HC_DN, HC_R, SD, m, 4 * bt.mmax, b.skp.ptr, &self.s)?;
             }
-        } else if hc.inject != 0 {
+        } else if need_inj {
             self.gmulti(crate::tc::BF16, &[(hc.down, 0, 1.0, HC_R, b.dn.ptr, HC_DN), (hc.inject, 0, 1.0, 4, b.dn.ptr + (HC_R * 4) as u64, HC_DN)], nr, SD, SD, m)?;
         } else {
             self.gbf(hc.down, nr, SD, b.dn.ptr, HC_DN, HC_R, SD, m)?;
         }
         self.mark("hcr_down")?;
         let (dn, a256) = (b.dn.ptr, b.act256.ptr);
-        let injp: u64 = if hc.inject != 0 { inj } else { 0 };
+        let injp: u64 = if need_inj { inj } else { 0 };
         launch(&bt.k.hc_act, mm, HC_R as u32, 0, &self.s, &mut args![dn, a256, injp])?;
         self.mark("hcr_act")?;
         if let (Some((tc, x)), true) = (mx, bt.hc_perm) {
@@ -836,27 +852,31 @@ impl Model {
 
     fn wb_moe_b(&self, m: usize, bf: bool) -> R<()> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
-        let (h, nul, sl, wt, ns, inj) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, MOE_NSLOTS as i32, b.inj_m.ptr);
+        let (h, nul, sl, wt, ns, inj, sd_bf) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, MOE_NSLOTS as i32, b.inj_m.ptr, b.sd_out.ptr);
         let sbp: u64 = if bf { bt.tc.as_ref().map(|t| t.dn_bf).unwrap_or(0) } else { 0 };
-        launch2(&bt.k.hc_wb, ((D / 256) as u32, m as u32), 256, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp])
+        launch2(&bt.k.hc_wb, ((D / 256) as u32, m as u32), 256, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, sd_bf])
     }
-    fn wb_moe_norm_b(&self, m: usize, bf: bool, next_nw: u64) -> R<()> {
+    fn wb_moe_norm_b(&self, m: usize, bf: bool, next_nw: u64, next_inj_w: u64, next_inj_out: u64) -> R<bool> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
-        let (h, nul, sl, wt, ns, inj, nr) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, MOE_NSLOTS as i32, b.inj_m.ptr, b.normed.ptr);
+        let (h, nul, sl, wt, ns, inj, sd_bf, nr) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, MOE_NSLOTS as i32, b.inj_m.ptr, b.sd_out.ptr, b.normed.ptr);
         let sbp: u64 = if bf { bt.tc.as_ref().map(|t| t.dn_bf).unwrap_or(0) } else { 0 };
         if m < 64 {
-            launch2(&bt.k.hc_wb_norm_s4, (4, m as u32), 512, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, next_nw, nr])
+            launch2(&bt.k.hc_wb_norm_s4, (4, m as u32), 512, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, sd_bf, next_nw, nr])?;
+            Ok(false)
         } else {
-            launch(&bt.k.hc_wb_norm, m as u32, 1024, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, next_nw, nr])
+            launch(&bt.k.hc_wb_norm, m as u32, 1024, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, sd_bf, next_nw, nr, next_inj_w, next_inj_out])?;
+            Ok(next_inj_w != 0)
         }
     }
-    fn wb_branch_norm_b(&self, m: usize, inj: u64, next_nw: u64) -> R<()> {
+    fn wb_branch_norm_b(&self, m: usize, inj: u64, next_nw: u64, next_inj_w: u64, next_inj_out: u64) -> R<bool> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
         let (h, br, nul, z0, nr) = (b.h.ptr, b.branch.ptr, 0u64, 0i32, b.normed.ptr);
         if m < 64 {
-            launch2(&bt.k.hc_wb_norm_s4, (4, m as u32), 512, 0, &self.s, &mut args![h, br, nul, nul, z0, inj, nul, next_nw, nr])
+            launch2(&bt.k.hc_wb_norm_s4, (4, m as u32), 512, 0, &self.s, &mut args![h, br, nul, nul, z0, inj, nul, nul, next_nw, nr])?;
+            Ok(false)
         } else {
-            launch(&bt.k.hc_wb_norm, m as u32, 1024, 0, &self.s, &mut args![h, br, nul, nul, z0, inj, nul, next_nw, nr])
+            launch(&bt.k.hc_wb_norm, m as u32, 1024, 0, &self.s, &mut args![h, br, nul, nul, z0, inj, nul, nul, next_nw, nr, next_inj_w, next_inj_out])?;
+            Ok(next_inj_w != 0)
         }
     }
 
@@ -1023,12 +1043,13 @@ impl Model {
                     launch2(&kb.ple, (4, ns), 1024, (9 * D * 2) as u32, s, &mut args![h, k, v, nk, nq, nc, cw, tl, p_seg, nrb, vf])?;
                     self.mark("ple")?;
                 }
+                let mut skip_ahc_inj = false;
                 if pending {
-                    self.wb_moe_norm_b(m, true, l.ahc.norm)?;
+                    skip_ahc_inj = self.wb_moe_norm_b(m, true, l.ahc.norm, l.ahc.inject, b.inj_a.ptr)?;
                     skip_ahc_norm = true;
                 }
                 self.mark("wb")?;
-                self.hc_read_b(&l.ahc, b.inj_a.ptr, m, skip_ahc_norm)?;
+                self.hc_read_b(&l.ahc, b.inj_a.ptr, m, skip_ahc_norm, skip_ahc_inj)?;
                 if let Some(df) = &self.dflash {
                     cuda::set_pdl_paused(true);
                     df.record_tap(li, b.mixed.ptr, m, s)?;
@@ -1038,8 +1059,8 @@ impl Model {
                 match &l.mix {
                     Mix::Gdn { qkv, z, b: wb, a: wa, conv, a_log, dt_bias, norm, out } => {
                         self.gmulti_mix(&[
-                            (qkv.fmt, qkv.w, qkv.sc, qkv.ws2, qkv.n, b.p_qkv.ptr, SD),
-                            (z.fmt, z.w, z.sc, z.ws2, z.n, b.z.ptr, GDN_VDIM),
+                            (qkv.fmt, qkv.w, qkv.sc, qkv.ws2, qkv.n, b.p_qkv.ptr, SD | crate::tc::BF16_OUT),
+                            (z.fmt, z.w, z.sc, z.ws2, z.n, b.z.ptr, GDN_VDIM | crate::tc::BF16_OUT),
                             (crate::tc::BF16, *wb, 0, 1.0, GDN_NV, b.ba.ptr, GDN_BA),
                             (crate::tc::BF16, *wa, 0, 1.0, GDN_NV, b.ba.ptr + (GDN_NV * 4) as u64, GDN_BA),
                         ], b.mixed.ptr, D, D, m)?;
@@ -1091,20 +1112,20 @@ impl Model {
                             launch2(&kb.gdn_head, (GDN_NV as u32, ns), 128, 128 * 128 * 4, s, &mut args![ga, zp, bap, al, dtb, nw, st, go, p_seg, gb, db, kbp, vf])?;
                         }
                         self.mark("gdn_core")?;
-                        self.glin(out, b.gout.ptr, GDN_VDIM, b.branch.ptr, D, m)?;
+                        self.glin(out, b.gout.ptr, GDN_VDIM, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
                         self.mark("mix_out")?;
                     }
                     Mix::Attn { q, k, v, qn, kn, o, idx, iqn, ikn } => {
                         if bt.qsa {
                             self.gmulti_mix(&[
-                                (q.fmt, q.w, q.sc, q.ws2, q.n, b.qg.ptr, ATTN_QG),
+                                (q.fmt, q.w, q.sc, q.ws2, q.n, b.qg.ptr, ATTN_QG | crate::tc::BF16_OUT),
                                 (k.fmt, k.w, k.sc, k.ws2, k.n, b.kf.ptr, 512),
                                 (v.fmt, v.w, v.sc, v.ws2, v.n, b.vf.ptr, 512),
                                 (crate::tc::BF16, *idx, 0, 1.0, 640, b.iqk.ptr, 640),
                             ], b.mixed.ptr, D, D, m)?;
                         } else {
                             self.gmulti(q.fmt, &[
-                                (q.w, q.sc, q.ws2, q.n, b.qg.ptr, ATTN_QG),
+                                (q.w, q.sc, q.ws2, q.n, b.qg.ptr, ATTN_QG | crate::tc::BF16_OUT),
                                 (k.w, k.sc, k.ws2, k.n, b.kf.ptr, 512),
                                 (v.w, v.sc, v.ws2, v.n, b.vf.ptr, 512),
                             ], b.mixed.ptr, D, D, m)?;
@@ -1152,13 +1173,13 @@ impl Model {
                         let gt = b.gated.ptr;
                         self.attn_rows(qo, kcp, vcp, qg, p_pos, p_slot, maxpos, gt, selp, ncp, mm)?;
                         self.mark("attn")?;
-                        self.glin(o, b.gated.ptr, ATTN_QOUT, b.branch.ptr, D, m)?;
+                        self.glin(o, b.gated.ptr, ATTN_QOUT, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
                         self.mark("mix_out")?;
                     }
                 }
-                self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm)?;
+                let skip_mhc_inj = self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm, l.mhc.inject, b.inj_m.ptr)?;
                 self.mark("wb")?;
-                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true)?;
+                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true, skip_mhc_inj)?;
                 self.mark("hc_read")?;
                 self.gmulti_mix(&[
                     (crate::tc::BF16, l.gate, 0, 1.0, MOE_NE, b.rlog.ptr, MOE_NE),
@@ -1182,24 +1203,30 @@ impl Model {
                 self.mark("swiglu")?;
                 tc.moe(false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
                 self.mark("exp_dn")?;
-                self.glin(&l.sd, b.sact.ptr, MOE_I, b.dn_out.ptr + (MOE_TOPK * D * 4) as u64, MOE_NSLOTS * D, m)?;
+                self.glin(&l.sd, b.sact.ptr, MOE_I, b.sd_out.ptr, D | crate::tc::BF16_OUT, m)?;
                 self.mark("shared")?;
                 pending = true;
             }
             let mut skip_fin_norm = false;
             if pending {
-                self.wb_moe_norm_b(m, true, self.fin.norm)?;
+                self.wb_moe_norm_b(m, true, self.fin.norm, 0, 0)?;
                 skip_fin_norm = true;
             }
             self.mark("wb")?;
-            self.hc_read_b(&self.fin, 0, m, skip_fin_norm)?;
+            self.hc_read_b(&self.fin, 0, m, skip_fin_norm, true)?;
             self.mark("hc_read")?;
+            let use_head_fp4 = nl > 0 && nl <= 12 && self.lm_head_fp4.is_some();
             if nl > 0 {
                 let (src, dst) = (b.mixed.ptr, b.lmx.ptr);
                 launch2(&kb.gather, ((D / 256) as u32, nl as u32), 256, 0, s, &mut args![src, p_lr, dst])?;
-                self.glin(&self.lm_head, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
+                let (head_lin, mg_p) = if use_head_fp4 {
+                    (self.lm_head_fp4.as_ref().unwrap(), b.margin.ptr)
+                } else {
+                    (&self.lm_head, 0u64)
+                };
+                self.glin(head_lin, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
                 let (lg, v_, am) = (b.logits.ptr, VOCAB as i32, b.amax.ptr);
-                launch(&kb.argmax, nl as u32, 1024, 0, s, &mut args![lg, v_, am])?;
+                launch(&kb.argmax, nl as u32, 1024, 0, s, &mut args![lg, v_, am, mg_p])?;
             }
         }
         if capturing {
@@ -1208,20 +1235,85 @@ impl Model {
             bt.graphs.as_ref().unwrap().borrow_mut().insert(gkey, g);
         }
         let mut out = Vec::with_capacity(nl);
+        let used_fp4 = nl > 0 && nl <= 12 && self.lm_head_fp4.is_some();
         if nl > 0 {
-            unsafe { cuda::dtoh_async(bt.h_amax.ptr, b.amax.ptr, nl * 4, s)?; }
+            unsafe {
+                cuda::dtoh_async(bt.h_amax.ptr, b.amax.ptr, nl * 4, s)?;
+                if used_fp4 { cuda::dtoh_async(bt.h_margin.ptr, b.margin.ptr, nl * 4, s)?; }
+            }
         }
         s.sync()?;
+        bt.last_nl.set(nl);
+        bt.logits_fp4.set(used_fp4);
+        if used_fp4 { bt.head_calls.set(bt.head_calls.get() + 1); }
         self.mark("head")?;
         if nl > 0 {
             let am = unsafe { std::slice::from_raw_parts(bt.h_amax.ptr as *const i32, nl) };
             for (i, &r) in lrows.iter().enumerate() { out.push((r as usize, am[i] as u32)); }
+            if used_fp4 && nl == 1 && self.head_margin(0) < self.head_margin {
+                out[0].1 = self.exact_head_range(0, 1)?[0];
+                bt.logits_fp4.set(false);
+            }
         }
         Ok(out)
     }
 
+    pub fn head_margin_thresh(&self) -> f32 { self.head_margin }
+
+    pub fn head_margin(&self, row: usize) -> f32 {
+        let bt = self.bat.as_ref().unwrap();
+        if !bt.logits_fp4.get() { return f32::INFINITY; }
+        unsafe { *std::slice::from_raw_parts(bt.h_margin.ptr as *const f32, bt.vcap).get(row).unwrap_or(&f32::INFINITY) }
+    }
+
+    pub fn head_amax(&self, row: usize) -> u32 {
+        let bt = self.bat.as_ref().unwrap();
+        unsafe { *std::slice::from_raw_parts(bt.h_amax.ptr as *const i32, bt.vcap).get(row).unwrap_or(&0) as u32 }
+    }
+
+    /// Recompute exact MXFP8 lm_head + argmax for logit rows [start..start+count] (margin fallback).
+    pub fn exact_head_range(&self, start: usize, count: usize) -> R<Vec<u32>> {
+        let bt = self.bat.as_ref().ok_or("batch not enabled")?;
+        if count == 0 { return Ok(vec![]); }
+        if !bt.logits_fp4.get() {
+            let am = unsafe { std::slice::from_raw_parts(bt.h_amax.ptr as *const i32, bt.vcap) };
+            return Ok((start..start + count).map(|i| am[i] as u32).collect());
+        }
+        let b = &bt.b;
+        let nl = bt.last_nl.get();
+        let up_count = nl.saturating_sub(start).max(count);
+        let lmx_p = b.lmx.ptr + (start * D * 2) as u64;
+        let lg_p = b.logits.ptr + (start * VOCAB * 4) as u64;
+        let am_p = b.amax.ptr + (start * 4) as u64;
+        self.glin(&self.lm_head, lmx_p, D, lg_p, VOCAB, up_count)?;
+        let (v_, nul) = (VOCAB as i32, 0u64);
+        launch(&bt.k.argmax, up_count as u32, 1024, 0, &self.s, &mut args![lg_p, v_, am_p, nul])?;
+        unsafe {
+            cuda::dtoh_async(bt.h_amax.ptr.add(start * 4), am_p, up_count * 4, &self.s)?;
+        }
+        self.s.sync()?;
+        bt.head_fallbacks.set(bt.head_fallbacks.get() + 1);
+        if start == 0 && up_count >= nl { bt.logits_fp4.set(false); }
+        let mg = unsafe { std::slice::from_raw_parts_mut(bt.h_margin.ptr as *mut f32, bt.vcap) };
+        for i in start..start + up_count { mg[i] = f32::INFINITY; }
+        let am = unsafe { std::slice::from_raw_parts(bt.h_amax.ptr as *const i32, bt.vcap) };
+        Ok((start..start + count).map(|i| am[i] as u32).collect())
+    }
+
+    /// Ensure all logit rows of the last pass contain exact MXFP8 logits (for temperature > 0 sampling / oracle logprobs).
+    pub fn ensure_exact_logits(&self) -> R<()> {
+        let bt = self.bat.as_ref().ok_or("batch not enabled")?;
+        let nl = bt.last_nl.get();
+        if bt.logits_fp4.get() && nl > 0 {
+            let _ = self.exact_head_range(0, nl)?;
+            bt.logits_fp4.set(false);
+        }
+        Ok(())
+    }
+
     /// Exact GPU top-64 (id, logit) for a logit row (2,000x less D2H than logits_of!).
     pub fn topk64_of(&self, row: usize) -> R<Vec<(u32, f32)>> {
+        self.ensure_exact_logits()?;
         let bt = self.bat.as_ref().ok_or("batch not enabled")?;
         let b = &bt.b;
         let lg_p = b.logits.ptr + (row * VOCAB * 4) as u64;
@@ -1299,7 +1391,8 @@ impl Model {
         let df = self.dflash.as_mut().ok_or("dflash not loaded")?;
         let bt = self.bat.as_ref().ok_or("batch not enabled")?;
         let tc = bt.tc.as_ref().ok_or("dflash requires FERRITE_TC=1")?;
-        let lm = (self.lm_head.fmt, self.lm_head.w, self.lm_head.sc, self.lm_head.ws2);
+        let lm_use = self.lm_head_fp4.as_ref().unwrap_or(&self.lm_head);
+        let lm = (lm_use.fmt, lm_use.w, lm_use.sc, lm_use.ws2);
         cuda::set_pdl_paused(true);
         let r = df.draft_blocks(reqs, uniforms, self.embed, lm, tc, bt.b.skp.ptr, &self.s);
         cuda::set_pdl_paused(false);
@@ -1375,10 +1468,10 @@ impl Model {
             self.glin(&mt.fc_h, b.mhn.ptr, D, b.mhsp.ptr, D, 4 * m)?;
             { let (eo, hsp) = (b.meo.ptr, b.mhsp.ptr); launch2(&kb.addst, ((D / 256) as u32, mm), 256, 0, s, &mut args![eo, hsp, h])?; }
             let l = &mt.layer; let lsl = bt.mls.as_ref().unwrap();
-            self.hc_read_b(&l.ahc, b.inj_a.ptr, m, false)?;
+            self.hc_read_b(&l.ahc, b.inj_a.ptr, m, false, false)?;
             if let Mix::Attn { q, k, v, qn, kn, o, idx, iqn, ikn } = &l.mix {
                 self.gmulti(crate::tc::BF16, &[
-                    (q.w, 0, 1.0, q.n, b.qg.ptr, ATTN_QG),
+                    (q.w, 0, 1.0, q.n, b.qg.ptr, ATTN_QG | crate::tc::BF16_OUT),
                     (k.w, 0, 1.0, k.n, b.kf.ptr, 512),
                     (v.w, 0, 1.0, v.n, b.vf.ptr, 512),
                     (*idx, 0, 1.0, 640, b.iqk.ptr, 640),
@@ -1394,7 +1487,7 @@ impl Model {
                 launch(&kb.qpool, mm, 128, 0, s, &mut args![ikc, ikn_, ifr, p_pos, p_slot, maxpos, pooled])?;
                 if compact && m2 > 0 {
                     let tc = bt.tc.as_ref().unwrap(); let tmp = b.gu_out.ptr;
-                    for (buf, rb) in [(b.qout.ptr, ATTN_QOUT * 2), (b.qg.ptr, ATTN_QG * 4), (b.iq.ptr, 512 * 2), (b.h.ptr, SD * 2), (b.inj_a.ptr, 16)] {
+                    for (buf, rb) in [(b.qout.ptr, ATTN_QOUT * 2), (b.qg.ptr, ATTN_QG * 2), (b.iq.ptr, 512 * 2), (b.h.ptr, SD * 2), (b.inj_a.ptr, 16)] {
                         tc.gather(buf, p_lr, m2, rb, tmp, s)?;
                         cuda::copy_d2d(buf, tmp, m2 * rb, s)?;
                     }
@@ -1409,13 +1502,13 @@ impl Model {
                     }
                     let gt = b.gated.ptr;
                     self.attn_rows(qo, kcp, vcp, qg, pp2, ps2, maxpos, gt, selp, ncp, mm2)?;
-                    self.glin(o, b.gated.ptr, ATTN_QOUT, b.branch.ptr, D, m2)?;
+                    self.glin(o, b.gated.ptr, ATTN_QOUT, b.branch.ptr, D | crate::tc::BF16_OUT, m2)?;
                 }
             }
             let (m, mm, p_lr) = (m2, mm2, plr2);
             if m > 0 {
-                self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm)?;
-                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true)?;
+                let skip_mhc_inj = self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm, l.mhc.inject, b.inj_m.ptr)?;
+                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true, skip_mhc_inj)?;
                 self.gmulti(crate::tc::BF16, &[
                     (l.gate, 0, 1.0, MOE_NE, b.rlog.ptr, MOE_NE),
                     (l.sgate, 0, 1.0, 1, b.slog.ptr, 1),
@@ -1435,11 +1528,11 @@ impl Model {
                 let gbf: i32 = tc.bf16out as i32;
                 launch2(&kb.swiglu, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
                 tc.moe_f(fmt, false, ep_use, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
-                self.glin(&l.sd, b.sact.ptr, MOE_I, b.dn_out.ptr + (MOE_TOPK * D * 4) as u64, MOE_NSLOTS * D, m)?;
+                self.glin(&l.sd, b.sact.ptr, MOE_I, b.sd_out.ptr, D | crate::tc::BF16_OUT, m)?;
                 self.wb_moe_b(m, true)?;
                 let nl = lrows.len();
                 if nl > 0 {
-                    self.hc_read_b(&mt.mixer, 0, m, false)?;
+                    self.hc_read_b(&mt.mixer, 0, m, false, true)?;
                     let (src, dst) = (b.mixed.ptr, b.lmx.ptr);
                     launch2(&kb.gather, ((D / 256) as u32, nl as u32), 256, 0, s, &mut args![src, p_lr, dst])?;
                     self.glin(&self.lm_head, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
@@ -1470,6 +1563,7 @@ impl Model {
     }
 
     pub fn logits_of(&self, i: usize) -> R<Vec<f32>> {
+        self.ensure_exact_logits()?;
         Ok(self.bat.as_ref().unwrap().b.logits.download_at(i * VOCAB, VOCAB)?)
     }
 }
@@ -1542,14 +1636,17 @@ pub fn q4_oracle(view: &str, path: &str) -> R<()> {
         let lph = c.get("logprobs_head").and_then(|x| x.as_arr()).unwrap_or(&[]);
         m.reset_slot(0)?;
         let tp = Instant::now();
+        let mut last_am = 0u32;
         for c0 in (0..ids.len()).step_by(mmax) {
             let c1 = (c0 + mmax).min(ids.len());
             let rows: Vec<Row> = (c0..c1).map(|p| Row { slot: 0, tok: ids[p], pos: p, logits: p + 1 == ids.len() }).collect();
-            m.forward(&rows)?;
+            let r = m.forward(&rows)?;
+            if let Some(x) = r.last() { last_am = x.1; }
         }
         let tpre = tp.elapsed().as_secs_f64();
         let td = Instant::now();
         let mut cagree = 0usize;
+        let mut head_eq = 0usize;
         let mut first_diff = None;
         let mut clp_sum = 0.0f64;
         let mut clp_max = 0.0f64;
@@ -1557,6 +1654,7 @@ pub fn q4_oracle(view: &str, path: &str) -> R<()> {
         for gi in 0..gen.len() {
             let lg = m.logits_of(0)?;
             let am = argmax(&lg) as u32;
+            if last_am == am { head_eq += 1; }
             if am == gen[gi] { agree += 1; cagree += 1; } else if first_diff.is_none() { first_diff = Some((gi, am, gen[gi])); }
             total += 1;
             if gi < lph.len() {
@@ -1568,13 +1666,14 @@ pub fn q4_oracle(view: &str, path: &str) -> R<()> {
                 }
             }
             if gi + 1 < gen.len() {
-                m.forward(&[Row { slot: 0, tok: gen[gi], pos: ids.len() + gi, logits: true }])?;
+                let r = m.forward(&[Row { slot: 0, tok: gen[gi], pos: ids.len() + gi, logits: true }])?;
+                if let Some(x) = r.last() { last_am = x.1; }
             }
         }
         let tdec = td.elapsed().as_secs_f64();
-        println!("oracle {name:<12} prompt={:<5} prefill={:.0} tok/s | dec={:.1} tok/s | top1={cagree}/{} first_diff={:?} | mean|dlp|={:.4} max={:.3}",
+        println!("oracle {name:<12} prompt={:<5} prefill={:.0} tok/s | dec={:.1} tok/s | top1={cagree}/{} head_eq={head_eq}/{} first_diff={:?} | mean|dlp|={:.4} max={:.3}",
                  ids.len(), ids.len() as f64 / tpre, (gen.len().saturating_sub(1)) as f64 / tdec.max(1e-9),
-                 gen.len(), first_diff, clp_sum / clp_n.max(1) as f64, clp_max);
+                 gen.len(), gen.len(), first_diff, clp_sum / clp_n.max(1) as f64, clp_max);
     }
     println!("Q4 ORACLE SUMMARY: top-1 agree {agree}/{total} = {:.4}, mean |dlogprob| {:.4}, max {:.3} (n={lp_n})",
              agree as f64 / total.max(1) as f64, lp_sum / lp_n.max(1) as f64, lp_max);

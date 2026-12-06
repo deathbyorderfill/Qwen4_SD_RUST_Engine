@@ -11,6 +11,11 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 pub const BF16: usize = 0;
 pub const FP4: usize = 1;
 pub const MX8: usize = 3;
+/// Set bit 30 on `ldy` to request direct BF16 output (encoded as negative `ldy` in CUDA kernels).
+pub const BF16_OUT: usize = 1 << 30;
+#[inline] fn enc_ldy(ldy: usize) -> i32 {
+    if ldy & BF16_OUT != 0 { -((ldy & !BF16_OUT) as i32) } else { ldy as i32 }
+}
 
 struct QuantKernels {
     _m: Module,
@@ -264,7 +269,7 @@ impl Tc {
                 let st = pt_stages(fmt, r, self.tpipe);
                 (&self.f[&format!("tc_ptki_f{fmt}_r{r}_s{st}")], (st * pt_stage(fmt, r)).max(32768), true)
             } else { (&self.f[&format!("tc_tki_f{fmt}_r{r}")], 0, false) };
-            let (ldx_, ldy_, n_, k_, m_, ks_) = (ldx as i32, ldy as i32, n as i32, k as i32, m as i32, ks as i32);
+            let (ldx_, ldy_, n_, k_, m_, ks_) = (ldx as i32, enc_ldy(ldy), n as i32, k as i32, m as i32, ks as i32);
             let (nb, mb) = (((n + 127) / 128) as u32, ((m + 63) / 64) as u32);
             let g = if swap_xy { (mb, nb, 1) } else { (nb, mb, 1) };
             unsafe { f.launch(g, (256, 1, 1), sm as u32, s.s, &mut args![w, ws, ws2, x, ldx_, y, ldy_, n_, k_, m_, ks_])?; }
@@ -286,14 +291,14 @@ impl Tc {
         };
         if ks > 1 && ks * m * n * 4 > self.skp_bytes { return Err(format!("tc: split-K partials {} B > buffer {} B", ks * m * n * 4, self.skp_bytes).into()); }
         let yy = if ks > 1 { skp } else { y };
-        let (ldx_, ldy_, n_, k_, m_) = (ldx as i32, ldy as i32, n as i32, k as i32, m as i32);
+        let (ldx_, ldy_, n_, k_, m_) = (ldx as i32, enc_ldy(ldy), n as i32, k as i32, m as i32);
         let (grid, bs) = if tiled {
             let (nb, mb) = (((n + 127) / 128) as u32, ((m + 63) / 64) as u32);
             (if swap_xy { (mb, nb, ks as u32) } else { (nb, mb, ks as u32) }, 256)
         } else { ((((n + 63) / 64) as u32, ((m + 8 * ct - 1) / (8 * ct)) as u32, ks as u32), 128) };
         unsafe { f.launch(grid, (bs, 1, 1), sm as u32, s.s, &mut args![w, ws, ws2, x, ldx_, yy, ldy_, n_, k_, m_])?; }
         if ks > 1 {
-            let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, ldy as i32);
+            let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, enc_ldy(ldy));
             unsafe { self.skred.launch((((m * n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![skp, ks_, m_, n_, y, ldy_, ws2])?; }
         }
         Ok(())
@@ -316,7 +321,7 @@ impl Tc {
             let (r, ks) = self.plan_m(fmt, n, k, m, cap_m, tiled);
             if i == 0 { r0 = r; } else if r != r0 { return Err("multi: matrices need the same R".into()); }
             let yy = if ks > 1 { let p = skp + off; off += (ks * m * n * 4) as u64; off = (off + 255) & !255; red.push((p, ks, n, y, ldy, ws2)); p } else { y };
-            a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { ldy as i32 }, ks: ks as i32, b0: b0 as i32, pad: 0 };
+            a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { enc_ldy(ldy) }, ks: ks as i32, b0: b0 as i32, pad: 0 };
             b0 += ((n + if tiled { 127 } else { 63 }) / if tiled { 128 } else { 64 }) * ks;
         }
         if off as usize > self.skp_bytes { return Err("multi: split-K partials exceed the buffer".into()); }
@@ -341,7 +346,7 @@ impl Tc {
         } else { (b0 as u32, ((m + 8 * ct - 1) / (8 * ct)) as u32, 1) };
         unsafe { f.launch(grid, (if tiled { 256 } else { 128 }, 1, 1), sm as u32, s.s, &mut args![a, x, ldx_, k_, m_])?; }
         for (p, ks, n, y, ldy, ws2) in red {
-            let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, ldy as i32);
+            let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, enc_ldy(ldy));
             unsafe { self.skred.launch((((m * n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![p, ks_, m_, n_, y, ldy_, ws2])?; }
         }
         Ok(())
@@ -375,7 +380,7 @@ impl Tc {
         for (i, &(fmt, w, ws, ws2, n, y, ldy)) in mats.iter().enumerate() {
             let (_, ks) = self.plan_m(fmt, n, k, m, cap_m, false);
             let yy = if ks > 1 { let p = skp + off; off += (ks * m * n * 4) as u64; off = (off + 255) & !255; red.push((p, ks, n, y, ldy, ws2)); p } else { y };
-            a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { ldy as i32 }, ks: ks as i32, b0: b0 as i32, fmt: fmt as i32 };
+            a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { enc_ldy(ldy) }, ks: ks as i32, b0: b0 as i32, fmt: fmt as i32 };
             b0 += ((n + 63) / 64) * ks;
         }
         if off as usize > self.skp_bytes { return Err("multi_mix: split-K partials exceed the buffer".into()); }
@@ -384,7 +389,7 @@ impl Tc {
         let (ldx_, k_, m_) = (ldx as i32, k as i32, m as i32);
         unsafe { f.launch((b0 as u32, ((m + 8 * ct - 1) / (8 * ct)) as u32, 1), (128, 1, 1), 0, s.s, &mut args![a, x, ldx_, k_, m_])?; }
         for (p, ks, n, y, ldy, ws2) in red {
-            let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, ldy as i32);
+            let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, enc_ldy(ldy));
             unsafe { self.skred.launch((((m * n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![p, ks_, m_, n_, y, ldy_, ws2])?; }
         }
         Ok(())

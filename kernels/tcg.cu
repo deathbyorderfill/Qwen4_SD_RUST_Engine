@@ -238,8 +238,11 @@ __device__ __forceinline__ void tc_dense_blk(const uint8_t* __restrict__ W, cons
             for (int j = 0; j < 2; j++) {
                 const int m = m0 + c * 8 + 2 * t + j;
                 if (n < N && m < M) {
-                    if (ks == 1) Y[(size_t)m * ldy + n] = acc[c][2 * h + j] * ws2;
-                    else Y[((size_t)z * M + m) * N + n] = acc[c][2 * h + j];
+                    if (ks == 1) {
+                        const float v = acc[c][2 * h + j] * ws2;
+                        if (ldy < 0) reinterpret_cast<bf16*>(Y)[(size_t)m * (-ldy) + n] = __float2bfloat16_rn(v);
+                        else Y[(size_t)m * ldy + n] = v;
+                    } else Y[((size_t)z * M + m) * N + n] = acc[c][2 * h + j];
                 }
             }
         }
@@ -445,8 +448,11 @@ __device__ __forceinline__ void tc_tiled_blk(const uint8_t* __restrict__ W, cons
             for (int j = 0; j < 2; j++) {
                 const int m = m0 + c * 8 + 2 * t + j;
                 if (n < N && m < M) {
-                    if (ks == 1) Y[(size_t)m * ldy + n] = acc[c][2 * h + j] * ws2;
-                    else Y[((size_t)z * M + m) * N + n] = acc[c][2 * h + j];
+                    if (ks == 1) {
+                        const float v = acc[c][2 * h + j] * ws2;
+                        if (ldy < 0) reinterpret_cast<bf16*>(Y)[(size_t)m * (-ldy) + n] = __float2bfloat16_rn(v);
+                        else Y[(size_t)m * ldy + n] = v;
+                    } else Y[((size_t)z * M + m) * N + n] = acc[c][2 * h + j];
                 }
             }
         }
@@ -554,17 +560,38 @@ __device__ __forceinline__ void tc_ptiled_blk(const uint8_t* __restrict__ W, con
         }
     }
     __syncthreads();
-    const int ldy_eff = (ks == 1) ? ldy : N;
-    float* Yb = (ks == 1) ? Y : (Y + (size_t)z * M * N);
-    if (nb0 + 128 <= N && ((ldy_eff & 3) == 0)) {
-        for (int i = tid; i < 64 * 32; i += 256) {
-            const int lm = i >> 5, c4 = i & 31, m = m0 + lm;
-            if (m < M) *reinterpret_cast<float4*>(Yb + (size_t)m * ldy_eff + nb0 + c4 * 4) = *reinterpret_cast<const float4*>(sY + lm * 128 + c4 * 4);
+    const bool y_bf = (ks == 1 && ldy < 0);
+    const int ldy_eff = (ks == 1) ? (y_bf ? -ldy : ldy) : N;
+    if (y_bf) {
+        bf16* Ybf = reinterpret_cast<bf16*>(Y);
+        if (nb0 + 128 <= N && ((ldy_eff & 3) == 0)) {
+            for (int i = tid; i < 64 * 32; i += 256) {
+                const int lm = i >> 5, c4 = i & 31, m = m0 + lm;
+                if (m < M) {
+                    const float4 fv = *reinterpret_cast<const float4*>(sY + lm * 128 + c4 * 4);
+                    const __nv_bfloat162 b0 = __floats2bfloat162_rn(fv.x, fv.y);
+                    const __nv_bfloat162 b1 = __floats2bfloat162_rn(fv.z, fv.w);
+                    *reinterpret_cast<uint2*>(Ybf + (size_t)m * ldy_eff + nb0 + c4 * 4) = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+                }
+            }
+        } else {
+            for (int i = tid; i < 64 * 128; i += 256) {
+                const int lm = i >> 7, ln = i & 127, m = m0 + lm, n = nb0 + ln;
+                if (m < M && n < N) Ybf[(size_t)m * ldy_eff + n] = __float2bfloat16_rn(sY[lm * 128 + ln]);
+            }
         }
     } else {
-        for (int i = tid; i < 64 * 128; i += 256) {
-            const int lm = i >> 7, ln = i & 127, m = m0 + lm, n = nb0 + ln;
-            if (m < M && n < N) Yb[(size_t)m * ldy_eff + n] = sY[lm * 128 + ln];
+        float* Yb = (ks == 1) ? Y : (Y + (size_t)z * M * N);
+        if (nb0 + 128 <= N && ((ldy_eff & 3) == 0)) {
+            for (int i = tid; i < 64 * 32; i += 256) {
+                const int lm = i >> 5, c4 = i & 31, m = m0 + lm;
+                if (m < M) *reinterpret_cast<float4*>(Yb + (size_t)m * ldy_eff + nb0 + c4 * 4) = *reinterpret_cast<const float4*>(sY + lm * 128 + c4 * 4);
+            }
+        } else {
+            for (int i = tid; i < 64 * 128; i += 256) {
+                const int lm = i >> 7, ln = i & 127, m = m0 + lm, n = nb0 + ln;
+                if (m < M && n < N) Yb[(size_t)m * ldy_eff + n] = sY[lm * 128 + ln];
+            }
         }
     }
 }
@@ -1203,8 +1230,11 @@ __device__ __forceinline__ void tc_mxf8_dense_blk(const uint8_t* __restrict__ W,
             for (int j = 0; j < 2; j++) {
                 const int m = m0 + c * 8 + 2 * t + j;
                 if (n < N && m < M) {
-                    if (ks == 1) Y[(size_t)m * ldy + n] = acc[c][2 * h + j] * ws2;
-                    else Y[((size_t)z * M + m) * N + n] = acc[c][2 * h + j];
+                    if (ks == 1) {
+                        const float v = acc[c][2 * h + j] * ws2;
+                        if (ldy < 0) reinterpret_cast<bf16*>(Y)[(size_t)m * (-ldy) + n] = __float2bfloat16_rn(v);
+                        else Y[(size_t)m * ldy + n] = v;
+                    } else Y[((size_t)z * M + m) * N + n] = acc[c][2 * h + j];
                 }
             }
         }
@@ -1356,17 +1386,38 @@ __device__ __forceinline__ void tc_mxf8_ptiled_blk(const uint8_t* __restrict__ W
         }
     }
     __syncthreads();
-    const int ldy_eff = (ks == 1) ? ldy : N;
-    float* Yb = (ks == 1) ? Y : (Y + (size_t)z * M * N);
-    if (nb0 + 128 <= N && ((ldy_eff & 3) == 0)) {
-        for (int i = tid; i < 64 * 32; i += 256) {
-            const int lm = i >> 5, c4 = i & 31, m = m0 + lm;
-            if (m < M) *reinterpret_cast<float4*>(Yb + (size_t)m * ldy_eff + nb0 + c4 * 4) = *reinterpret_cast<const float4*>(sY + lm * 128 + c4 * 4);
+    const bool y_bf = (ks == 1 && ldy < 0);
+    const int ldy_eff = (ks == 1) ? (y_bf ? -ldy : ldy) : N;
+    if (y_bf) {
+        bf16* Ybf = reinterpret_cast<bf16*>(Y);
+        if (nb0 + 128 <= N && ((ldy_eff & 3) == 0)) {
+            for (int i = tid; i < 64 * 32; i += 256) {
+                const int lm = i >> 5, c4 = i & 31, m = m0 + lm;
+                if (m < M) {
+                    const float4 fv = *reinterpret_cast<const float4*>(sY + lm * 128 + c4 * 4);
+                    const __nv_bfloat162 b0 = __floats2bfloat162_rn(fv.x, fv.y);
+                    const __nv_bfloat162 b1 = __floats2bfloat162_rn(fv.z, fv.w);
+                    *reinterpret_cast<uint2*>(Ybf + (size_t)m * ldy_eff + nb0 + c4 * 4) = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+                }
+            }
+        } else {
+            for (int i = tid; i < 64 * 128; i += 256) {
+                const int lm = i >> 7, ln = i & 127, m = m0 + lm, n = nb0 + ln;
+                if (m < M && n < N) Ybf[(size_t)m * ldy_eff + n] = __float2bfloat16_rn(sY[lm * 128 + ln]);
+            }
         }
     } else {
-        for (int i = tid; i < 64 * 128; i += 256) {
-            const int lm = i >> 7, ln = i & 127, m = m0 + lm, n = nb0 + ln;
-            if (m < M && n < N) Yb[(size_t)m * ldy_eff + n] = sY[lm * 128 + ln];
+        float* Yb = (ks == 1) ? Y : (Y + (size_t)z * M * N);
+        if (nb0 + 128 <= N && ((ldy_eff & 3) == 0)) {
+            for (int i = tid; i < 64 * 32; i += 256) {
+                const int lm = i >> 5, c4 = i & 31, m = m0 + lm;
+                if (m < M) *reinterpret_cast<float4*>(Yb + (size_t)m * ldy_eff + nb0 + c4 * 4) = *reinterpret_cast<const float4*>(sY + lm * 128 + c4 * 4);
+            }
+        } else {
+            for (int i = tid; i < 64 * 128; i += 256) {
+                const int lm = i >> 7, ln = i & 127, m = m0 + lm, n = nb0 + ln;
+                if (m < M && n < N) Yb[(size_t)m * ldy_eff + n] = sY[lm * 128 + ln];
+            }
         }
     }
 }

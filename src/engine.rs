@@ -26,6 +26,8 @@ struct Seq {
     drafted: u64,
     accepted: u64,
     cached: usize,
+    acc_ema: f32,
+    is_pld: bool,
 }
 
 pub struct BatchEngine { tx: Mutex<Sender<Job>> }
@@ -202,12 +204,13 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let use_mtp = !use_df && spec_mode == "mtp" && m.has_mtp();
     let spec = use_df || use_mtp || spec_mode == "ngram";
     let use_pld = use_df && std::env::var("FERRITE_PLD").map(|v| v != "0").unwrap_or(true);
+    let adaptive_df = use_df && std::env::var("FERRITE_DF_ADAPTIVE").map(|v| v != "0").unwrap_or(true);
     let pld_k = env_usize("FERRITE_PLD_K", 8);
     let pld_n = env_usize("FERRITE_PLD_N", 4);
     let conf = std::env::var("FERRITE_MTP_CONF").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.6);
     let spec_k = if use_df { m.dflash_block_size().saturating_sub(1).max(if use_pld { pld_k } else { 0 }) } else { env_usize("FERRITE_SPEC_K", 6) };
     let spec_rows = env_usize("FERRITE_SPEC_ROWS", 48);
-    eprintln!("ferrite: spec {} (k {spec_k}, row budget {spec_rows}, pld={use_pld})", if use_df { "dflash2" } else if use_mtp { "mtp" } else if spec { "ngram" } else { "off" });
+    eprintln!("ferrite: spec {} (k {spec_k}, row budget {spec_rows}, pld={use_pld}, adaptive={adaptive_df})", if use_df { "dflash2" } else if use_mtp { "mtp" } else if spec { "ngram" } else { "off" });
     let mut slots: Vec<Option<Seq>> = (0..nslot).map(|_| None).collect();
     let prefix = std::env::var("FERRITE_PREFIX").map(|v| v != "0").unwrap_or(true);
     let verify = spec || prefix;
@@ -247,6 +250,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             slots[si] = Some(Seq {
                 drafts: vec![], df_cands: vec![], df_q: vec![], job, next: hit, pos: hit, last: 0, ngen: 0,
                 t_first: None, rng: seed, rounds: 0, toks, drafted: 0, accepted: 0, cached: hit,
+                acc_ema: 4.5, is_pld: false,
             });
         }
         for s in slots.iter_mut() { if s.as_ref().map(|q| q.job.cancel.load(Ordering::Relaxed)).unwrap_or(false) { *s = None; } }
@@ -260,7 +264,20 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 if q.next >= q.job.r.prompt.len() {
                     let room = q.job.r.max_tokens.saturating_sub(q.ngen + 1).min(maxpos.saturating_sub(q.pos + 2));
                     let d = if kcap == 0 { vec![] }
-                            else if use_df { q.drafts.iter().take(kcap.min(room)).cloned().collect() }
+                            else if use_df {
+                                let eff_k = if adaptive_df && !q.is_pld {
+                                    if live_dec == 1 && kcap >= 7 {
+                                        if q.acc_ema < 2.2 { 3 } else if q.acc_ema < 3.4 { 5 } else { kcap }
+                                    } else if live_dec >= 2 {
+                                        kcap.min(5)
+                                    } else {
+                                        kcap
+                                    }
+                                } else {
+                                    kcap
+                                };
+                                q.drafts.iter().take(eff_k.min(room)).cloned().collect()
+                            }
                             else if q.job.r.temperature > 1e-5 { vec![] }
                             else if use_mtp { q.drafts.iter().take(kcap.min(room)).cloned().collect() }
                             else { lookup(&q.toks, kcap.min(room)) };
@@ -299,7 +316,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
         if rows.is_empty() { continue; }
         let need_verify = verify && (plan.iter().any(|p| p.2) || (prefix && prompt_segs.iter().any(|p| p.2)));
         let tp = Instant::now();
-        let res = m.forward_v(&rows, need_verify)?;
+        let _res = m.forward_v(&rows, need_verify)?;
         let dt = tp.elapsed().as_secs_f64();
         npass += 1; nrows += rows.len() as u64; tpass += dt;
         let mut keep: Vec<(usize, usize)> = vec![];
@@ -312,10 +329,28 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             let q = slots[si].as_mut().unwrap();
             let mut emit: Vec<u32> = vec![];
             if q.job.r.temperature <= 1e-5 {
+                let hmt = m.head_margin_thresh();
                 let mut n = 0;
-                while n < d.len() && res[base + n].1 == d[n] { n += 1; }
-                for i in 0..=n { emit.push(res[base + i].1); }
+                while n < d.len() {
+                    if m.head_margin(base + n) < hmt {
+                        let _ = m.exact_head_range(base + n, (d.len() + 1) - n)?;
+                    }
+                    let tok = m.head_amax(base + n);
+                    emit.push(tok);
+                    if tok != d[n] { break; }
+                    n += 1;
+                }
+                if n == d.len() {
+                    if m.head_margin(base + n) < hmt {
+                        let _ = m.exact_head_range(base + n, 1)?;
+                    }
+                    emit.push(m.head_amax(base + n));
+                }
                 q.drafted += d.len() as u64; q.accepted += n as u64;
+                if is_dec && !d.is_empty() && !q.is_pld {
+                    let obs = if n == d.len() && d.len() < kcap { n as f32 + 1.5 } else { n as f32 };
+                    q.acc_ema = 0.65 * q.acc_ema + 0.35 * obs;
+                }
             } else if use_df && is_dec && !d.is_empty() && q.df_cands.len() >= d.len() {
                 let mut n_acc = 0usize;
                 let mut rejected = false;
@@ -344,6 +379,10 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     emit.push(sample_from_dist(&dist, &mut q.rng));
                 }
                 q.drafted += d.len() as u64; q.accepted += n_acc as u64;
+                if !q.is_pld {
+                    let obs = if n_acc == d.len() && d.len() < kcap { n_acc as f32 + 1.5 } else { n_acc as f32 };
+                    q.acc_ema = 0.65 * q.acc_ema + 0.35 * obs;
+                }
             } else {
                 let dist = if q.job.r.top_k <= 64 {
                     let tk = m.topk64_of(base)?;
@@ -467,7 +506,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             let pld_budget = pld_k.min((spec_rows / live_after).saturating_sub(1));
             for si in 0..nslot {
                 if let Some(q) = slots[si].as_mut() {
-                    q.drafts.clear(); q.df_cands.clear(); q.df_q.clear();
+                    q.drafts.clear(); q.df_cands.clear(); q.df_q.clear(); q.is_pld = false;
                     if q.next >= q.job.r.prompt.len() && q.pos + bsz < maxpos {
                         let is_g = q.job.r.temperature <= 1e-5;
                         if is_g && use_pld && pld_budget >= 4 {
@@ -475,6 +514,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                             let pl = lookup_strict(&q.toks, pld_budget.min(room), pld_n, 4);
                             if !pl.is_empty() {
                                 q.drafts = pl;
+                                q.is_pld = true;
                                 continue;
                             }
                         }

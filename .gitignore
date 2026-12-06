@@ -9,6 +9,8 @@ bench/ferrite_v3_*
 bench/ferrite_v4_*
 bench/ferrite_vs_sglang_spark.png
 bench/v4_long_probe*.json
+bench/v6_b8_probe.json
+bench/ferrite_v5_mtp_k3.json
 bench/gsm8k_150_dense_fp4.json
 bench/gsm8k_150_mx8.json
 bench/gsm8k_150_v2.json

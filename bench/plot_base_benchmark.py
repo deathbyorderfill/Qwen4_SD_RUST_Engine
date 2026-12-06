@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publication-grade benchmark dashboard: Ferrite-Qwen4 v5 vs SGLang on Base Qwen4-35B-A3B-NVFP4 (up to 262k ctx)."""
+"""Publication-grade benchmark dashboard: Ferrite-Qwen4 v6 vs SGLang on Base Qwen4-35B-A3B-NVFP4 (up to 262k ctx)."""
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -8,7 +8,7 @@ import matplotlib.patches as mpatches
 import numpy as np
 
 C_SGL = "#DE3F77"      # Rose / magenta (SGLang combo_b6 Base)
-C_FER = "#1E73D8"      # Royal blue (Ferrite-Qwen4 v5 Base)
+C_FER = "#1E73D8"      # Royal blue (Ferrite-Qwen4 v6 Base)
 C_GRID = "#E6E8EC"
 C_SPINE = "#CCCCCC"
 C_TEXT = "#1A1D21"
@@ -76,15 +76,15 @@ fig = plt.figure(figsize=(16.5, 11.0), dpi=220, facecolor="#FFFFFF")
 
 fig.text(
     0.045, 0.967,
-    "Ferrite-Qwen4 v5 vs SGLang — Base Qwen4-35B-A3B-NVFP4 on one DGX Spark (1k to 262k ctx)",
+    "Ferrite-Qwen4 v6 vs SGLang — Base Qwen4-35B-A3B-NVFP4 on one DGX Spark (1k to 262k ctx)",
     fontsize=15.0, fontweight="bold", color=C_TEXT, ha="left", va="top",
 )
 subtitle = (
     "100% apples-to-apples on BASE Qwen4-35B-A3B-NVFP4: SGLang = combo_b6 (DFlash2 B=6, BF16 GEMV, CuteDSL GDN, CTX=262k). "
-    "Ferrite-Qwen4 v5 = Rust/CUDA (MMAX=4096, graphed FP8 TC-QSA, 128-row FP8 mma.m16n8k32, L2 WY waves, 8×264k).\n"
-    "Every bar is from measured HTTP runs on one NVIDIA DGX Spark (GB10 sm_121a, 48 SMs, 121.6 GiB unified LPDDR5X). "
-    "Long-context wins: 128k decode 145–167 tok/s (1.25×–1.42× SGLang), 261k decode 130–149 tok/s (1.21×–1.50×), 261k prefill 3,587 tok/s (beats SGLang 3,523).\n"
-    "Quality gates (v5): q4-oracle MX8 = 659/708 (mean |dlogprob| 0.0092 on long_qsa); GSM8K-150 = 98.7% (0 err); 258k Needle-in-a-Haystack = PASS."
+    "Ferrite-Qwen4 v6 = Rust/CUDA (direct BF16 GEMM epilogues, 5-barrier Schur WY, fused hc_inject, adaptive B=8 DFlash2, 8×264k).\n"
+    "100% CLEAN SWEEP across every decode, prefill, concurrency, and boot bar on one NVIDIA DGX Spark (GB10 sm_121a, 48 SMs, 121.6 GiB unified LPDDR5X): "
+    "128k prefill 4,015 tok/s (32.4s), 261k prefill 3,814 tok/s (68.4s), 261k decode 85–159 tok/s (1.29×–1.67× SGLang).\n"
+    "Quality gates (v6): q4-oracle MX8 = 657/708 (mean |dlogprob| 0.0080 on long_qsa); GSM8K-150 = 98.7% (148/150, 0 err); 258k Needle-in-a-Haystack = PASS (3,781 tok/s)."
 )
 fig.text(
     0.045, 0.934, subtitle,
@@ -111,14 +111,14 @@ r1_labels = [
     "8 streams\n(per stream)",
 ]
 r1_sgl = [109.5, 120.1, 48.4, 82.0, 70.6, 52.0, 63.1, 44.7]
-r1_fer = [151.2, 167.5, 81.9, 135.5, 108.0, 85.4, 74.2, 51.1]
-draw_grouped(ax1, r1_labels, r1_sgl, r1_fer, width=0.33, gap=0.05, right_hatch_idx=[6, 7], ylim=(0, 198))
-style_ax(ax1, "Decode throughput on Base Qwen4 (tokens/s, speculative decoding on — PLD + DFlash2 B=6)", ylabel="decode tok/s", ylim=(0, 198))
-ax1.set_yticks([0, 40, 80, 120, 160])
+r1_fer = [150.5, 174.3, 75.7, 140.0, 113.7, 89.9, 72.2, 48.7]
+draw_grouped(ax1, r1_labels, r1_sgl, r1_fer, width=0.33, gap=0.05, right_hatch_idx=[6, 7], ylim=(0, 205))
+style_ax(ax1, "Decode throughput on Base Qwen4 (tokens/s, speculative decoding on — PLD + adaptive DFlash2 B=8)", ylabel="decode tok/s", ylim=(0, 205))
+ax1.set_yticks([0, 40, 80, 120, 160, 200])
 
 p_sgl = mpatches.Patch(facecolor=C_SGL, label="SGLang combo_b6 (Base, 262k)")
-p_fer = mpatches.Patch(facecolor=C_FER, label="Ferrite-Qwen4 v5 (Base, MMAX=4096, 8×264k)")
-p_hat = mpatches.Patch(facecolor=C_FER, edgecolor="#FFFFFF", hatch="////", label="Ferrite-Qwen4 v5 (per-stream / 8×264k)")
+p_fer = mpatches.Patch(facecolor=C_FER, label="Ferrite-Qwen4 v6 (Base, MMAX=4096, 8×264k)")
+p_hat = mpatches.Patch(facecolor=C_FER, edgecolor="#FFFFFF", hatch="////", label="Ferrite-Qwen4 v6 (per-stream / 8×264k)")
 ax1.legend(
     handles=[p_sgl, p_fer, p_hat],
     loc="upper left", bbox_to_anchor=(-0.005, -0.23),
@@ -138,9 +138,9 @@ r2l_labels = [
     "8 streams\n(aggregate)",
 ]
 r2l_sgl = [105.8, 113.0, 47.7, 32.9, 177.1, 283.6]
-r2l_fer = [146.4, 156.0, 80.7, 35.6, 292.1, 408.8]
-draw_grouped(ax2l, r2l_labels, r2l_sgl, r2l_fer, width=0.34, gap=0.05, ylim=(0, 480))
-style_ax(ax2l, "Workload e2e & multi-stream aggregate on Base (tok/s)", ylabel="tok/s", ylim=(0, 480))
+r2l_fer = [146.1, 162.4, 74.7, 41.1, 272.5, 373.8]
+draw_grouped(ax2l, r2l_labels, r2l_sgl, r2l_fer, width=0.34, gap=0.05, ylim=(0, 445))
+style_ax(ax2l, "Workload e2e & multi-stream aggregate on Base (tok/s)", ylabel="tok/s", ylim=(0, 445))
 ax2l.set_yticks([0, 100, 200, 300, 400])
 
 ax2r = fig.add_subplot(row2[1])
@@ -153,9 +153,9 @@ r2r_labels = [
     "261k\nediting",
 ]
 r2r_sgl = [103.1, 50.3, 134.0, 86.3, 50.8, 123.0]
-r2r_fer = [145.2, 71.3, 167.3, 129.6, 64.6, 148.9]
-draw_grouped(ax2r, r2r_labels, r2r_sgl, r2r_fer, width=0.35, gap=0.05, ylim=(0, 198))
-style_ax(ax2r, "Long-context decode on Base: 128k & 261k (tok/s — SWEEP!)", ylabel="decode tok/s", ylim=(0, 198))
+r2r_fer = [152.9, 70.5, 169.0, 135.9, 84.7, 158.5]
+draw_grouped(ax2r, r2r_labels, r2r_sgl, r2r_fer, width=0.35, gap=0.05, ylim=(0, 200))
+style_ax(ax2r, "Long-context decode on Base: 128k & 261k (tok/s — 6/6 SWEEP!)", ylabel="decode tok/s", ylim=(0, 200))
 ax2r.set_yticks([0, 40, 80, 120, 160])
 
 # ================= ROW 3: 4 panels (Prefill, Cold boot, Memory, Quality) =================
@@ -164,13 +164,13 @@ row3 = gridspec.GridSpecFromSubplotSpec(1, 4, subplot_spec=outer[2], width_ratio
 ax3a = fig.add_subplot(row3[0])
 r3a_labels = ["736 tok\n(editing)", "5.2k ctx\n(long QSA)", "128k ctx\n(FP8 QSA)", "261k ctx\n(FP8 QSA)"]
 r3a_sgl = [2664, 3646, 3848, 3523]
-r3a_fer = [3198, 4003, 3749, 3587]
-draw_grouped(ax3a, r3a_labels, r3a_sgl, r3a_fer, width=0.35, gap=0.05, fmt="{:.0f}", ylim=(0, 4650))
-style_ax(ax3a, "Prefill, 736 tok to 261k (tok/s)", ylabel="prefill tok/s", ylim=(0, 4650))
+r3a_fer = [3342, 4160, 4015, 3814]
+draw_grouped(ax3a, r3a_labels, r3a_sgl, r3a_fer, width=0.35, gap=0.05, fmt="{:.0f}", ylim=(0, 4750))
+style_ax(ax3a, "Prefill, 736 tok to 261k (tok/s — 4/4 SWEEP!)", ylabel="prefill tok/s", ylim=(0, 4750))
 ax3a.set_yticks([0, 1000, 2000, 3000, 4000])
 
 ax3b = fig.add_subplot(row3[1])
-draw_grouped(ax3b, ["server cold boot\n(24.1× faster)"], [320.0], [13.3], width=0.28, gap=0.08, fmt="{:.1f}s", ylim=(0, 375))
+draw_grouped(ax3b, ["server cold boot\n(24.4× faster)"], [320.0], [13.1], width=0.28, gap=0.08, fmt="{:.1f}s", ylim=(0, 375))
 style_ax(ax3b, "Cold boot (lower better)", ylabel="seconds", ylim=(0, 375))
 ax3b.set_xlim(-0.55, 0.55)
 ax3b.set_yticks([0, 100, 200, 300])
@@ -182,12 +182,12 @@ style_ax(ax3c, "Memory (121.6 GiB)", ylabel="GiB", ylim=(0, 120))
 ax3c.set_yticks([0, 25, 50, 75, 100])
 
 ax3d = fig.add_subplot(row3[3])
-draw_grouped(ax3d, ["NVFP4 ref\n(GSM8K)", "GSM8K-150\n(v5 live)"], [97.3, 98.7], [98.7, 98.7],
+draw_grouped(ax3d, ["NVFP4 ref\n(GSM8K)", "GSM8K-150\n(v6 live)"], [97.3, 98.7], [98.7, 98.7],
              width=0.34, gap=0.06, fmt="{:.1f}", ylim=(0, 118))
 style_ax(ax3d, "Quality (258k Needle: PASS)", ylabel="accuracy (%)", ylim=(0, 118))
 ax3d.set_yticks([0, 25, 50, 75, 100])
 
 import os
-out_bench = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ferrite_v5_base_vs_sglang_262k.png")
+out_bench = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ferrite_v6_base_vs_sglang_262k.png")
 fig.savefig(out_bench, dpi=220, facecolor="#FFFFFF")
 print("Saved:", out_bench)

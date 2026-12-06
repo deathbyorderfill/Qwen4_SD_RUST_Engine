@@ -1,0 +1,911 @@
+{
+  "summary": {
+    "model": "qwen4",
+    "n": 150,
+    "errors": 0,
+    "score": 0.9866666666666667,
+    "baseline_nvfp4_score": 0.9727065959059894
+  },
+  "results": [
+    {
+      "ok": true,
+      "pred": "18",
+      "gold": "18",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "3",
+      "gold": "3",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "70000",
+      "gold": "70000",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "540",
+      "gold": "540",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "20",
+      "gold": "20",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "64",
+      "gold": "64",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "260",
+      "gold": "260",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "160",
+      "gold": "160",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "45",
+      "gold": "45",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "460",
+      "gold": "460",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "366",
+      "gold": "366",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "694",
+      "gold": "694",
+      "error": null
+    },
+    {
+      "ok": false,
+      "pred": "12",
+      "gold": "13",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "18",
+      "gold": "18",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "60",
+      "gold": "60",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "125",
+      "gold": "125",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "230",
+      "gold": "230",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "57500",
+      "gold": "57500",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "7",
+      "gold": "7",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "6",
+      "gold": "6",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "15",
+      "gold": "15",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "14",
+      "gold": "14",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "7",
+      "gold": "7",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "8",
+      "gold": "8",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "26",
+      "gold": "26",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "2",
+      "gold": "2",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "243",
+      "gold": "243",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "16",
+      "gold": "16",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "25",
+      "gold": "25",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "104",
+      "gold": "104",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "109",
+      "gold": "109",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "80",
+      "gold": "80",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "35",
+      "gold": "35",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "70",
+      "gold": "70",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "23",
+      "gold": "23",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "9",
+      "gold": "9",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "75",
+      "gold": "75",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "2",
+      "gold": "2",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "10",
+      "gold": "10",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "18",
+      "gold": "18",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "8",
+      "gold": "8",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "200",
+      "gold": "200",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "26",
+      "gold": "26",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "48",
+      "gold": "48",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "20",
+      "gold": "20",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "104",
+      "gold": "104",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "163",
+      "gold": "163",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "800",
+      "gold": "800",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "8",
+      "gold": "8",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "30",
+      "gold": "30",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "294",
+      "gold": "294",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "5",
+      "gold": "5",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "15",
+      "gold": "15",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "40",
+      "gold": "40",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "40",
+      "gold": "40",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "14",
+      "gold": "14",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "3",
+      "gold": "3",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "83",
+      "gold": "83",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "57",
+      "gold": "57",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "187",
+      "gold": "187",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "17",
+      "gold": "17",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "1430",
+      "gold": "1430",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "25000",
+      "gold": "25000",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "1596",
+      "gold": "1596",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "300",
+      "gold": "300",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "36",
+      "gold": "36",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "48",
+      "gold": "48",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "595",
+      "gold": "595",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "36",
+      "gold": "36",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "60",
+      "gold": "60",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "7425",
+      "gold": "7425",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "60",
+      "gold": "60",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "221",
+      "gold": "221",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "255",
+      "gold": "255",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "88",
+      "gold": "88",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "60",
+      "gold": "60",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "5",
+      "gold": "5",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "100",
+      "gold": "100",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "6",
+      "gold": "6",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "70",
+      "gold": "70",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "10",
+      "gold": "10",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "17",
+      "gold": "17",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "623",
+      "gold": "623",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "600",
+      "gold": "600",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "15",
+      "gold": "15",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "44",
+      "gold": "44",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "22",
+      "gold": "22",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "9360",
+      "gold": "9360",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "8000",
+      "gold": "8000",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "24",
+      "gold": "24",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "225",
+      "gold": "225",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "28",
+      "gold": "28",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "4",
+      "gold": "4",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "36",
+      "gold": "36",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "348",
+      "gold": "348",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "40",
+      "gold": "40",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "3",
+      "gold": "3",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "12",
+      "gold": "12",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "5",
+      "gold": "5",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "58",
+      "gold": "58",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "175",
+      "gold": "175",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "6",
+      "gold": "6",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "26",
+      "gold": "26",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "140",
+      "gold": "140",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "500",
+      "gold": "500",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "20",
+      "gold": "20",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "72",
+      "gold": "72",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "3",
+      "gold": "3",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "50",
+      "gold": "50",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "28",
+      "gold": "28",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "45",
+      "gold": "45",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "16",
+      "gold": "16",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "24",
+      "gold": "24",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "25",
+      "gold": "25",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "6",
+      "gold": "6",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "90",
+      "gold": "90",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "42",
+      "gold": "42",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "360",
+      "gold": "360",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "4",
+      "gold": "4",
+      "error": null
+    },
+    {
+      "ok": false,
+      "pred": "40",
+      "gold": "95200",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "240",
+      "gold": "240",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "27",
+      "gold": "27",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "48",
+      "gold": "48",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "50",
+      "gold": "50",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "10",
+      "gold": "10",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "10",
+      "gold": "10",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "82",
+      "gold": "82",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "120",
+      "gold": "120",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "880",
+      "gold": "880",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "10000",
+      "gold": "10000",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "30",
+      "gold": "30",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "940",
+      "gold": "940",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "60",
+      "gold": "60",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "13",
+      "gold": "13",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "720",
+      "gold": "720",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "40",
+      "gold": "40",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "6",
+      "gold": "6",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "29",
+      "gold": "29",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "105",
+      "gold": "105",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "70",
+      "gold": "70",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "20",
+      "gold": "20",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "400",
+      "gold": "400",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "140",
+      "gold": "140",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "16",
+      "gold": "16",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "20",
+      "gold": "20",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "4000",
+      "gold": "4000",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "2125",
+      "gold": "2125",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "75",
+      "gold": "75",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "30",
+      "gold": "30",
+      "error": null
+    },
+    {
+      "ok": true,
+      "pred": "16",
+      "gold": "16",
+      "error": null
+    }
+  ]
+}

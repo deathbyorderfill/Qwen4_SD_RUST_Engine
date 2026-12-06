@@ -258,9 +258,9 @@ extern "C" __global__ void hc_mix_b(const float* __restrict__ up, const bf16* __
     mixed[(size_t)r * D + d] = __float2bfloat16_rn(acc / 4.0f);
 }
 // Small-M fused writeback + next hc_norm: 4 parallel blocks per row (grid (4, M) x 512) for high SM occupancy at M < 16
-extern "C" __global__ void __launch_bounds__(512) hc_wb_norm_s4_b(bf16* __restrict__ h, const float* __restrict__ branch_f32,
+extern "C" __global__ void __launch_bounds__(512) hc_wb_norm_s4_b(bf16* __restrict__ h, const bf16* __restrict__ branch_bf,
         const float* __restrict__ slots, const float* __restrict__ wts, int nslots, const float* __restrict__ inj,
-        const bf16* __restrict__ sb, const bf16* __restrict__ nw, bf16* __restrict__ normed) { PDL_ENTRY
+        const bf16* __restrict__ sb, const bf16* __restrict__ sd_bf, const bf16* __restrict__ nw, bf16* __restrict__ normed) { PDL_ENTRY
     const int s = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
     const size_t base = (size_t)r * SD + (size_t)s * D;
     const float injs = inj[r * 4 + s];
@@ -269,13 +269,16 @@ extern "C" __global__ void __launch_bounds__(512) hc_wb_norm_s4_b(bf16* __restri
     for (int k = 0; k < 4; k++) {
         const int d = tid + k * 512;
         float b;
-        if (branch_f32) {
-            b = bfr(branch_f32[(size_t)r * D + d]);
+        if (branch_bf) {
+            b = ld(branch_bf + (size_t)r * D + d);
         } else {
             float a = 0.f;
             for (int j = 0; j < nslots; j++) {
-                a += (sb && j < MOE_TOPK ? ld(sb + ((size_t)r * MOE_TOPK + j) * D + d)
-                                         : bfr(slots[((size_t)r * MOE_NSLOTS + j) * D + d])) * wts[r * MOE_NSLOTS + j];
+                float v;
+                if (sb && j < MOE_TOPK) v = ld(sb + ((size_t)r * MOE_TOPK + j) * D + d);
+                else if (sd_bf && j == MOE_TOPK) v = ld(sd_bf + (size_t)r * D + d);
+                else v = bfr(slots[((size_t)r * MOE_NSLOTS + j) * D + d]);
+                a += v * wts[r * MOE_NSLOTS + j];
             }
             b = bfr(a);
         }
@@ -291,30 +294,34 @@ extern "C" __global__ void __launch_bounds__(512) hc_wb_norm_s4_b(bf16* __restri
         normed[base + d] = __float2bfloat16_rn(vals[k] * rinv * (1.0f + ld(nw + (size_t)s * D + d)));
     }
 }
-// Fused writeback + next hc_norm: computes b ONCE per (r,d) and updates + RMSNorms all 4 streams in ONE block!
-// Eliminates 4x redundant reads of MoE dn_out at large M! grid M x 1024
-extern "C" __global__ void __launch_bounds__(1024) hc_wb_norm_b(bf16* __restrict__ h, const float* __restrict__ branch_f32,
+// Fused writeback + next hc_norm + optional next hc_inject (eliminates 79x 64 MiB normed re-reads at M >= 64!). grid M x 1024
+extern "C" __global__ void __launch_bounds__(1024) hc_wb_norm_b(bf16* __restrict__ h, const bf16* __restrict__ branch_bf,
         const float* __restrict__ slots, const float* __restrict__ wts, int nslots, const float* __restrict__ inj,
-        const bf16* __restrict__ sb, const bf16* __restrict__ nw, bf16* __restrict__ normed) { PDL_ENTRY
+        const bf16* __restrict__ sb, const bf16* __restrict__ sd_bf, const bf16* __restrict__ nw, bf16* __restrict__ normed,
+        const bf16* __restrict__ inj_w, float* __restrict__ inj_out) { PDL_ENTRY
     const int r = blockIdx.x, tid = threadIdx.x;
     const size_t ro = (size_t)r * SD;
     float b[2];
 #pragma unroll
     for (int k = 0; k < 2; k++) {
         const int d = tid + k * 1024;
-        if (branch_f32) {
-            b[k] = bfr(branch_f32[(size_t)r * D + d]);
+        if (branch_bf) {
+            b[k] = ld(branch_bf + (size_t)r * D + d);
         } else {
             float a = 0.f;
             for (int j = 0; j < nslots; j++) {
-                a += (sb && j < MOE_TOPK ? ld(sb + ((size_t)r * MOE_TOPK + j) * D + d)
-                                         : bfr(slots[((size_t)r * MOE_NSLOTS + j) * D + d])) * wts[r * MOE_NSLOTS + j];
+                float v;
+                if (sb && j < MOE_TOPK) v = ld(sb + ((size_t)r * MOE_TOPK + j) * D + d);
+                else if (sd_bf && j == MOE_TOPK) v = ld(sd_bf + (size_t)r * D + d);
+                else v = bfr(slots[((size_t)r * MOE_NSLOTS + j) * D + d]);
+                a += v * wts[r * MOE_NSLOTS + j];
             }
             b[k] = bfr(a);
         }
     }
     const float inj0 = inj[r * 4 + 0], inj1 = inj[r * 4 + 1], inj2 = inj[r * 4 + 2], inj3 = inj[r * 4 + 3];
     const float injs[4] = {inj0, inj1, inj2, inj3};
+    float ia0 = 0.f, ia1 = 0.f, ia2 = 0.f, ia3 = 0.f;
 #pragma unroll
     for (int s = 0; s < S; s++) {
         const size_t so = (size_t)s * D;
@@ -324,21 +331,58 @@ extern "C" __global__ void __launch_bounds__(1024) hc_wb_norm_b(bf16* __restrict
         h[ro + so + tid + 1024] = __float2bfloat16_rn(h1);
         const float ss = block_sum(h0 * h0 + h1 * h1);
         const float rinv = 1.0f / sqrtf(ss / D + 1e-6f);
-        normed[ro + so + tid] = __float2bfloat16_rn(h0 * rinv * (1.0f + ld(nw + so + tid)));
-        normed[ro + so + tid + 1024] = __float2bfloat16_rn(h1 * rinv * (1.0f + ld(nw + so + tid + 1024)));
+        const bf16 n0 = __float2bfloat16_rn(h0 * rinv * (1.0f + ld(nw + so + tid)));
+        const bf16 n1 = __float2bfloat16_rn(h1 * rinv * (1.0f + ld(nw + so + tid + 1024)));
+        normed[ro + so + tid] = n0;
+        normed[ro + so + tid + 1024] = n1;
+        if (inj_w) {
+            const float nf0 = __bfloat162float(n0), nf1 = __bfloat162float(n1);
+            const size_t o0 = so + tid, o1 = so + tid + 1024;
+            ia0 = fmaf(nf0, ld(inj_w + (size_t)0 * SD + o0), fmaf(nf1, ld(inj_w + (size_t)0 * SD + o1), ia0));
+            ia1 = fmaf(nf0, ld(inj_w + (size_t)1 * SD + o0), fmaf(nf1, ld(inj_w + (size_t)1 * SD + o1), ia1));
+            ia2 = fmaf(nf0, ld(inj_w + (size_t)2 * SD + o0), fmaf(nf1, ld(inj_w + (size_t)2 * SD + o1), ia2));
+            ia3 = fmaf(nf0, ld(inj_w + (size_t)3 * SD + o0), fmaf(nf1, ld(inj_w + (size_t)3 * SD + o1), ia3));
+        }
+    }
+    if (inj_w) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            ia0 += __shfl_xor_sync(0xffffffffu, ia0, o);
+            ia1 += __shfl_xor_sync(0xffffffffu, ia1, o);
+            ia2 += __shfl_xor_sync(0xffffffffu, ia2, o);
+            ia3 += __shfl_xor_sync(0xffffffffu, ia3, o);
+        }
+        __shared__ float ism[4][32];
+        const int w = tid >> 5, l = tid & 31;
+        if (l == 0) { ism[0][w] = ia0; ism[1][w] = ia1; ism[2][w] = ia2; ism[3][w] = ia3; }
+        __syncthreads();
+        if (tid < 4) {
+            float sv = 0.f;
+#pragma unroll
+            for (int j = 0; j < 32; j++) sv += ism[tid][j];
+            const float v = bfr(bfr(sv) / 4.0f);
+            inj_out[r * 4 + tid] = bfr(2.0f * bfr(sigm(v)));
+        }
     }
 }
 
 // branch [M][D] bf16 or slots [M][nslots][D] f32 with wts [M][9]; inj [M][4]; grid (D/256, M)
 extern "C" __global__ void hc_writeback_b(bf16* __restrict__ h, const bf16* __restrict__ branch, const float* __restrict__ slots,
-                                          const float* __restrict__ wts, int nslots, const float* __restrict__ inj, const bf16* __restrict__ sb) { PDL_ENTRY 
+                                          const float* __restrict__ wts, int nslots, const float* __restrict__ inj, const bf16* __restrict__ sb,
+                                          const bf16* __restrict__ sd_bf) { PDL_ENTRY 
     const int d = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (d >= D) return;
     float b;
     if (branch) b = ld(branch + (size_t)r * D + d);
-    else {   // sb (FERRITE_MOE_BF16): expert slots 0..7 as bf16 [M][8][D], slot 8 (shared) stays fp32
+    else {   // sb (FERRITE_MOE_BF16): expert slots 0..7 as bf16 [M][8][D], sd_bf: slot 8 (shared) as bf16 [M][D]
         float a = 0.f;
-        for (int k = 0; k < nslots; k++) a += (sb && k < MOE_TOPK ? ld(sb + ((size_t)r * MOE_TOPK + k) * D + d) : bfr(slots[((size_t)r * MOE_NSLOTS + k) * D + d])) * wts[r * MOE_NSLOTS + k];
+        for (int k = 0; k < nslots; k++) {
+            float v;
+            if (sb && k < MOE_TOPK) v = ld(sb + ((size_t)r * MOE_TOPK + k) * D + d);
+            else if (sd_bf && k == MOE_TOPK) v = ld(sd_bf + (size_t)r * D + d);
+            else v = bfr(slots[((size_t)r * MOE_NSLOTS + k) * D + d]);
+            a += v * wts[r * MOE_NSLOTS + k];
+        }
         b = bfr(a);
     }
 #pragma unroll
@@ -346,7 +390,7 @@ extern "C" __global__ void hc_writeback_b(bf16* __restrict__ h, const bf16* __re
 }
 
 // ---------------- Gated DeltaNet (16 K heads x 128, 32 V heads x 128 -> QKV=8192=SD) ----------------
-extern "C" __global__ void gdn_conv_b(const float* __restrict__ P, bf16* __restrict__ cstate, const bf16* __restrict__ cw, bf16* __restrict__ act, const int* __restrict__ seg,
+extern "C" __global__ void gdn_conv_b(const bf16* __restrict__ P, bf16* __restrict__ cstate, const bf16* __restrict__ cw, bf16* __restrict__ act, const int* __restrict__ seg,
                                       bf16* __restrict__ curb, int verify) { PDL_ENTRY 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= SD) return;
@@ -355,13 +399,13 @@ extern "C" __global__ void gdn_conv_b(const float* __restrict__ P, bf16* __restr
     float x0 = ld(st + c), x1 = ld(st + SD + c), x2 = ld(st + 2 * SD + c);
     const float w0 = ld(cw + c * 4 + 0), w1 = ld(cw + c * 4 + 1), w2 = ld(cw + c * 4 + 2), w3 = ld(cw + c * 4 + 3);
     for (int r = r0; r < r1; r++) {
-        const float cur = bfr(P[(size_t)r * SD + c]);
+        const float cur = ld(P + (size_t)r * SD + c);
         float acc = w0 * x0;
         acc += w1 * x1;
         acc += w2 * x2;
         acc += w3 * cur;
         act[(size_t)r * SD + c] = __float2bfloat16_rn(acc / (1.0f + expf(-acc)));
-        if (curb) curb[(size_t)r * SD + c] = __float2bfloat16_rn(cur);
+        if (curb) curb[(size_t)r * SD + c] = P[(size_t)r * SD + c];
         x0 = x1; x1 = x2; x2 = cur;
     }
     if (!verify) { st[c] = __float2bfloat16_rn(x0); st[SD + c] = __float2bfloat16_rn(x1); st[2 * SD + c] = __float2bfloat16_rn(x2); }
@@ -375,8 +419,8 @@ extern "C" __global__ void gdn_conv_commit_b(bf16* __restrict__ cstate, const bf
     for (int r = r0; r < r0 + n; r++) { x0 = x1; x1 = x2; x2 = curb[(size_t)r * SD + c]; }
     st[c] = x0; st[SD + c] = x1; st[2 * SD + c] = x2;
 }
-// act [M][SD] bf16, z [M][4096] f32, ba [M][64] f32, state per slot [32][128][128] f32; gout [M][4096]; grid (32, nseg) x 128
-extern "C" __global__ void __launch_bounds__(128) gdn_head_b(const bf16* __restrict__ act, const float* __restrict__ z, const float* __restrict__ ba,
+// act [M][SD] bf16, z [M][4096] bf16, ba [M][64] f32, state per slot [32][128][128] f32; gout [M][4096]; grid (32, nseg) x 128
+extern "C" __global__ void __launch_bounds__(128) gdn_head_b(const bf16* __restrict__ act, const bf16* __restrict__ z, const float* __restrict__ ba,
         const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, const bf16* __restrict__ normw, float* __restrict__ state, bf16* __restrict__ gout,
         const int* __restrict__ seg, float* __restrict__ gbuf, float* __restrict__ dbuf, float* __restrict__ kbuf, int verify) { PDL_ENTRY 
     const int hv = blockIdx.x, hk = hv / GDN_VPK, j = threadIdx.x;
@@ -411,7 +455,7 @@ extern "C" __global__ void __launch_bounds__(128) gdn_head_b(const bf16* __restr
         const float yss = block_sum(y * y);
         const float rinv = 1.0f / sqrtf(yss / 128.0f + 1e-6f);
         const float yn = bfr(bfr(y * rinv) * nw);
-        gout[(size_t)r * GDN_VDIM + hv * 128 + j] = __float2bfloat16_rn(yn * sigm(bfr(z[(size_t)r * GDN_VDIM + hv * 128 + j])));
+        gout[(size_t)r * GDN_VDIM + hv * 128 + j] = __float2bfloat16_rn(yn * sigm(ld(z + (size_t)r * GDN_VDIM + hv * 128 + j)));
         __syncthreads();
     }
     if (!verify) for (int i = 0; i < 128; i++) Sg[i * 128] = Ssm[i * 128 + j];
@@ -431,12 +475,12 @@ extern "C" __global__ void __launch_bounds__(128) gdn_commit_b(float* __restrict
 
 // ---------------- full attention (16 Q / 2 KV x 256, Q_PER_KV = 8) ----------------
 // qg [M][8192], kf/vf [M][512] f32; per-slot caches [maxpos][2][256] bf16; grid (18, M) x 256
-extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const float* __restrict__ qg, const float* __restrict__ kf, const float* __restrict__ vf,
+extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const bf16* __restrict__ qg, const float* __restrict__ kf, const float* __restrict__ vf,
         const bf16* __restrict__ qn, const bf16* __restrict__ kn, const float* __restrict__ inv_freq, const int* __restrict__ rpos, const int* __restrict__ rslot,
         int maxpos, bf16* __restrict__ qout, bf16* __restrict__ kcache, bf16* __restrict__ vcache) { PDL_ENTRY 
     const int hb = blockIdx.x, d = threadIdx.x, r = blockIdx.y, pos = rpos[r];
     const bool isq = hb < ATTN_NQ;
-    const float x = bfr(isq ? qg[(size_t)r * ATTN_QG + hb * 512 + d] : kf[r * 512 + (hb - ATTN_NQ) * 256 + d]);
+    const float x = isq ? ld(qg + (size_t)r * ATTN_QG + hb * 512 + d) : bfr(kf[r * 512 + (hb - ATTN_NQ) * 256 + d]);
     const float ss = block_sum(x * x);
     const float rinv = 1.0f / sqrtf(ss / 256.0f + 1e-6f);
     __shared__ float xn[256];
@@ -459,7 +503,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep_b(const float* __res
 // grid (16, M) x 256; smem CH*4
 #define CH 4096
 extern "C" __global__ void __launch_bounds__(256) attn_b(const bf16* __restrict__ q, const bf16* __restrict__ kcache, const bf16* __restrict__ vcache,
-        const float* __restrict__ qg, const int* __restrict__ rpos, const int* __restrict__ rslot, int maxpos, bf16* __restrict__ gated,
+        const bf16* __restrict__ qg, const int* __restrict__ rpos, const int* __restrict__ rslot, int maxpos, bf16* __restrict__ gated,
         const int* __restrict__ sel, const int* __restrict__ ncomp) { PDL_ENTRY 
     __shared__ float sc[CH];
     __shared__ float qs[256];
@@ -497,7 +541,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_b(const bf16* __restrict_
         __syncthreads();
     }
     o = bfr(o / l);
-    const float gt = bfr(qg[(size_t)r * ATTN_QG + h * 512 + 256 + d]);
+    const float gt = ld(qg + (size_t)r * ATTN_QG + h * 512 + 256 + d);
     gated[(size_t)r * ATTN_QOUT + h * 256 + d] = __float2bfloat16_rn(o / (1.0f + expf(-gt)));
 }
 
@@ -631,24 +675,33 @@ extern "C" __global__ void gather_rows(const bf16* __restrict__ src, const int* 
     const int d = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y;
     if (d < D) dst[(size_t)i * D + d] = src[(size_t)idx[i] * D + d];
 }
-extern "C" __global__ void __launch_bounds__(1024) argmax_b(float* __restrict__ lg, int V, int* __restrict__ out) { PDL_ENTRY 
+extern "C" __global__ void __launch_bounds__(1024) argmax_b(float* __restrict__ lg, int V, int* __restrict__ out, float* __restrict__ margin_out) { PDL_ENTRY 
     float* l = lg + (size_t)blockIdx.x * V;
-    float bv = -INFINITY; int bi = 0x7fffffff;
+    float b1 = -INFINITY, b2 = -INFINITY; int i1 = 0x7fffffff;
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
         const float x = bfr(l[i]); l[i] = x;
-        if (x > bv) { bv = x; bi = i; }
+        if (x > b1) { b2 = b1; b1 = x; i1 = i; }
+        else if (x > b2) { b2 = x; }
     }
-    __shared__ float sv[32]; __shared__ int si[32];
+    __shared__ float sv1[32], sv2[32]; __shared__ int si1[32];
     for (int o = 16; o > 0; o >>= 1) {
-        float ov = __shfl_xor_sync(0xffffffffu, bv, o); int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        float ob1 = __shfl_xor_sync(0xffffffffu, b1, o);
+        float ob2 = __shfl_xor_sync(0xffffffffu, b2, o);
+        int oi1 = __shfl_xor_sync(0xffffffffu, i1, o);
+        if (ob1 > b1 || (ob1 == b1 && oi1 < i1)) { b2 = fmaxf(b1, ob2); b1 = ob1; i1 = oi1; }
+        else { b2 = fmaxf(b2, ob1); }
     }
-    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    if ((threadIdx.x & 31) == 0) { sv1[threadIdx.x >> 5] = b1; sv2[threadIdx.x >> 5] = b2; si1[threadIdx.x >> 5] = i1; }
     __syncthreads();
     if (threadIdx.x == 0) {
-        float b = sv[0]; int i0 = si[0];
-        for (int w = 1; w < 32; w++) if (sv[w] > b || (sv[w] == b && si[w] < i0)) { b = sv[w]; i0 = si[w]; }
-        out[blockIdx.x] = i0;
+        float m1 = sv1[0], m2 = sv2[0]; int id = si1[0];
+        for (int w = 1; w < 32; w++) {
+            float wb1 = sv1[w], wb2 = sv2[w]; int wi = si1[w];
+            if (wb1 > m1 || (wb1 == m1 && wi < id)) { m2 = fmaxf(m1, wb2); m1 = wb1; id = wi; }
+            else { m2 = fmaxf(m2, wb1); }
+        }
+        out[blockIdx.x] = id;
+        if (margin_out) margin_out[blockIdx.x] = m1 - m2;
     }
 }
 
@@ -1007,7 +1060,8 @@ extern "C" __global__ void splitk_reduce(const float* __restrict__ P, int ks, in
     if (i >= M * N) return;
     float a = P[i];
     for (int z = 1; z < ks; z++) a += P[(size_t)z * M * N + i];
-    Y[(size_t)(i / N) * ldy + i % N] = a * scale;
+    if (ldy < 0) reinterpret_cast<bf16*>(Y)[(size_t)(i / N) * (-ldy) + i % N] = __float2bfloat16_rn(a * scale);
+    else Y[(size_t)(i / N) * ldy + i % N] = a * scale;
 }
 
 // ---------------- MTP draft head ----------------
@@ -1211,7 +1265,7 @@ __device__ __forceinline__ void cp16_a(void* sdst, const void* gsrc, bool valid)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(gsrc), "r"(n) : "memory");
 }
 extern "C" __global__ void __launch_bounds__(128, 3) attn_tc_direct_b(const bf16* __restrict__ q, const bf16* __restrict__ kcache, const bf16* __restrict__ vcache,
-        const float* __restrict__ qg, const int* __restrict__ rpos, const int* __restrict__ rslot, int maxpos, const int* __restrict__ sel,
+        const bf16* __restrict__ qg, const int* __restrict__ rpos, const int* __restrict__ rslot, int maxpos, const int* __restrict__ sel,
         const int* __restrict__ ncomp, bf16* __restrict__ gated) { PDL_ENTRY
     __shared__ __align__(16) bf16 sK[ATK * 256];
     __shared__ __align__(16) bf16 sV[ATK * 256];
@@ -1326,19 +1380,19 @@ extern "C" __global__ void __launch_bounds__(128, 3) attn_tc_direct_b(const bf16
     }
     const float inv_l = 1.0f / l_run;
     const int h = kh * ATTN_QPKV + g;
-    const float* qgr = qg + (size_t)r * ATTN_QG + (size_t)h * 512 + 256;
+    const bf16* qgr = qg + (size_t)r * ATTN_QG + (size_t)h * 512 + 256;
     bf16* gtr = gated + (size_t)r * ATTN_QOUT + (size_t)h * 256;
 #pragma unroll
     for (int nt = 0; nt < 8; nt++) {
         const int d = warp * 64 + nt * 8 + 2 * t4;
         const float o0 = bfr(o[nt][0] * inv_l), o1 = bfr(o[nt][1] * inv_l);
-        const float g0 = bfr(qgr[d]), g1 = bfr(qgr[d + 1]);
+        const float g0 = ld(qgr + d), g1 = ld(qgr + d + 1);
         gtr[d]     = __float2bfloat16_rn(o0 / (1.0f + expf(-g0)));
         gtr[d + 1] = __float2bfloat16_rn(o1 / (1.0f + expf(-g1)));
     }
 }
 // grid (16, M) x 256
-extern "C" __global__ void __launch_bounds__(256) attn_tc_combine_b(const float* __restrict__ part, const float* __restrict__ ml, const float* __restrict__ qg,
+extern "C" __global__ void __launch_bounds__(256) attn_tc_combine_b(const float* __restrict__ part, const float* __restrict__ ml, const bf16* __restrict__ qg,
         const int* __restrict__ rpos, const int* __restrict__ ncomp, bf16* __restrict__ gated) { PDL_ENTRY
     const int h = blockIdx.x, kh = h / ATTN_QPKV, hi = h % ATTN_QPKV, r = blockIdx.y, d = threadIdx.x;
     const int end = rpos[r] + 1;
@@ -1355,7 +1409,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_tc_combine_b(const float*
         o += w * part[((pb + s) * 16 + hi) * 256 + d];
     }
     o = bfr(o / L);
-    const float gt = bfr(qg[(size_t)r * ATTN_QG + h * 512 + 256 + d]);
+    const float gt = ld(qg + (size_t)r * ATTN_QG + h * 512 + 256 + d);
     gated[(size_t)r * ATTN_QOUT + h * 256 + d] = __float2bfloat16_rn(o / (1.0f + expf(-gt)));
 }
 
@@ -1395,7 +1449,7 @@ extern "C" __global__ void __launch_bounds__(128) gdn_pre_b(const bf16* __restri
 }
 // Parallel 4-tap conv1d across all rows of all segments (for M >= 16): grid (SD/256, M) x 256
 // Also updates cstate on the last row of each segment when !verify!
-extern "C" __global__ void __launch_bounds__(256) gdn_conv_par_b(const float* __restrict__ P, bf16* __restrict__ cstate, const bf16* __restrict__ cw,
+extern "C" __global__ void __launch_bounds__(256) gdn_conv_par_b(const bf16* __restrict__ P, bf16* __restrict__ cstate, const bf16* __restrict__ cw,
         bf16* __restrict__ act, const int* __restrict__ seg, int nseg, bf16* __restrict__ curb, int verify) { PDL_ENTRY
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
@@ -1407,14 +1461,15 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv_par_b(const float* __
     }
     bf16* st = cstate + (size_t)slot * 3 * SD;
     const int d = r - r0;
-    const float x3 = bfr(P[(size_t)r * SD + c]);
-    const float x2 = d >= 1 ? bfr(P[(size_t)(r - 1) * SD + c]) : ld(st + 2 * SD + c);
-    const float x1 = d >= 2 ? bfr(P[(size_t)(r - 2) * SD + c]) : ld(st + (1 + d) * SD + c);
-    const float x0 = d >= 3 ? bfr(P[(size_t)(r - 3) * SD + c]) : ld(st + d * SD + c);
+    const bf16 b3 = P[(size_t)r * SD + c];
+    const float x3 = __bfloat162float(b3);
+    const float x2 = d >= 1 ? ld(P + (size_t)(r - 1) * SD + c) : ld(st + 2 * SD + c);
+    const float x1 = d >= 2 ? ld(P + (size_t)(r - 2) * SD + c) : ld(st + (1 + d) * SD + c);
+    const float x0 = d >= 3 ? ld(P + (size_t)(r - 3) * SD + c) : ld(st + d * SD + c);
     const float w0 = ld(cw + c * 4 + 0), w1 = ld(cw + c * 4 + 1), w2 = ld(cw + c * 4 + 2), w3 = ld(cw + c * 4 + 3);
     float acc = w0 * x0; acc += w1 * x1; acc += w2 * x2; acc += w3 * x3;
     act[(size_t)r * SD + c] = __float2bfloat16_rn(acc / (1.0f + expf(-acc)));
-    if (curb) curb[(size_t)r * SD + c] = __float2bfloat16_rn(x3);
+    if (curb) curb[(size_t)r * SD + c] = b3;
     if (!verify && r + 1 == r1) {
         st[c] = __float2bfloat16_rn(x1);
         st[SD + c] = __float2bfloat16_rn(x2);
@@ -1539,7 +1594,7 @@ extern "C" __global__ void __launch_bounds__(128) gdn_scan_b(const bf16* __restr
 }
 // Warp-level gdn_post_b: 1 warp (32 threads x 4 elems = 128 dims) per (hv, r), 4 warps/block -> ZERO __syncthreads!
 // grid (8, M) x 128
-extern "C" __global__ void __launch_bounds__(128) gdn_post_b(const bf16* __restrict__ ybuf, const float* __restrict__ z, const bf16* __restrict__ normw,
+extern "C" __global__ void __launch_bounds__(128) gdn_post_b(const bf16* __restrict__ ybuf, const bf16* __restrict__ z, const bf16* __restrict__ normw,
         bf16* __restrict__ gout) { PDL_ENTRY
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int hv = blockIdx.x * 4 + warp, r = blockIdx.y;
@@ -1547,16 +1602,18 @@ extern "C" __global__ void __launch_bounds__(128) gdn_post_b(const bf16* __restr
     const uint2 yr = *reinterpret_cast<const uint2*>(ybuf + off);
     const float2 y0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.x));
     const float2 y1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.y));
-    const float4 zv = *reinterpret_cast<const float4*>(z + off);
+    const uint2 zr = *reinterpret_cast<const uint2*>(z + off);
+    const float2 z0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.x));
+    const float2 z1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.y));
     float yss = y0.x * y0.x + y0.y * y0.y + y1.x * y1.x + y1.y * y1.y;
     for (int o = 16; o > 0; o >>= 1) yss += __shfl_xor_sync(0xffffffffu, yss, o);
     const float rinv = rsqrtf(yss / 128.0f + 1e-6f);
     const bf16* nw = normw + lane * 4;
     bf16* go = gout + off;
-    go[0] = __float2bfloat16_rn(bfr(bfr(y0.x * rinv) * ld(nw + 0)) * sigm(bfr(zv.x)));
-    go[1] = __float2bfloat16_rn(bfr(bfr(y0.y * rinv) * ld(nw + 1)) * sigm(bfr(zv.y)));
-    go[2] = __float2bfloat16_rn(bfr(bfr(y1.x * rinv) * ld(nw + 2)) * sigm(bfr(zv.z)));
-    go[3] = __float2bfloat16_rn(bfr(bfr(y1.y * rinv) * ld(nw + 3)) * sigm(bfr(zv.w)));
+    go[0] = __float2bfloat16_rn(bfr(bfr(y0.x * rinv) * ld(nw + 0)) * sigm(z0.x));
+    go[1] = __float2bfloat16_rn(bfr(bfr(y0.y * rinv) * ld(nw + 1)) * sigm(z0.y));
+    go[2] = __float2bfloat16_rn(bfr(bfr(y1.x * rinv) * ld(nw + 2)) * sigm(z1.x));
+    go[3] = __float2bfloat16_rn(bfr(bfr(y1.y * rinv) * ld(nw + 3)) * sigm(z1.y));
 }
 // commit2: grid (32, nseg) x 128
 extern "C" __global__ void __launch_bounds__(128) gdn_commit2_b(float* __restrict__ state, const float* __restrict__ gbuf, const float* __restrict__ dbuf,
@@ -1885,21 +1942,73 @@ extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_prep_b(
     }
     __syncthreads();
 
-    // Exact in-place inversion M = (I + L)^-1 in sL[64][SL64]
+    // Exact FP32 block-recursive inversion M = (I + L)^-1 in sL[64][SL64] (5 __syncthreads vs 126 serial!)
     if (tid < 64) sL[tid * SL64 + tid] = (tid < cn) ? 1.f : 0.f;
     __syncthreads();
-    for (int t = 1; t < cn; t++) {
-        float val = 0.f;
-        if (tid < t) {
-            val = -sL[t * SL64 + tid];
-            for (int p = tid + 1; p < t; p++) val = fmaf(-sL[t * SL64 + p], sL[p * SL64 + tid], val);
+    // Step 1: 4 warps independently invert four 16x16 diagonal blocks (zero cross-warp barriers!)
+    {
+        const int base = warp * 16;
+        for (int dt = 1; dt < 16; dt++) {
+            const int r = base + dt;
+            float val = 0.f;
+            if (r < cn && lane < dt) {
+                val = -sL[r * SL64 + base + lane];
+                for (int p = lane + 1; p < dt; p++)
+                    val = fmaf(-sL[r * SL64 + base + p], sL[(base + p) * SL64 + base + lane], val);
+            }
+            __syncwarp();
+            if (r < cn && lane < dt) sL[r * SL64 + base + lane] = val;
+            __syncwarp();
         }
-        __syncthreads();
-        if (tid < t) sL[t * SL64 + tid] = val;
-        __syncthreads();
     }
-    for (int r = 0; r < 64; r++) {
-        if (tid < 64) sM[r * S64 + tid] = __float2bfloat16_rn(sL[r * SL64 + tid]);
+    __syncthreads();
+    // Reuse dead sK[0..17408) as FP32 scratch sT (at most 1024 floats = 4096 B)
+    float* sT = reinterpret_cast<float*>(raw_sm);
+    // Step 2a: T_10 = L_10 @ M_00 and T_32 = L_32 @ M_22 (two 16x16 lower-tri products in parallel)
+    for (int idx = tid; idx < 512; idx += 128) {
+        const int blk = idx >> 8, rem = idx & 255, dr = rem >> 4, dc = rem & 15;
+        const int r0b = blk * 32 + 16, c0b = blk * 32;
+        float acc = 0.f;
+        if (r0b + dr < cn) {
+            for (int k = dc; k < 16; k++) acc = fmaf(sL[(r0b + dr) * SL64 + c0b + k], sL[(c0b + k) * SL64 + c0b + dc], acc);
+        }
+        sT[idx] = acc;
+    }
+    __syncthreads();
+    // Step 2b: M_10 = -M_11 @ T_10 and M_32 = -M_33 @ T_32
+    for (int idx = tid; idx < 512; idx += 128) {
+        const int blk = idx >> 8, rem = idx & 255, dr = rem >> 4, dc = rem & 15;
+        const int r0b = blk * 32 + 16, c0b = blk * 32;
+        float acc = 0.f;
+        if (r0b + dr < cn) {
+            for (int k = 0; k <= dr; k++) acc = fmaf(-sL[(r0b + dr) * SL64 + r0b + k], sT[blk * 256 + k * 16 + dc], acc);
+        }
+        sL[(r0b + dr) * SL64 + c0b + dc] = acc;
+    }
+    __syncthreads();
+    // Step 3a: T_bot = L_bot @ M_top (32x32)
+    for (int idx = tid; idx < 1024; idx += 128) {
+        const int dr = idx >> 5, dc = idx & 31;
+        float acc = 0.f;
+        if (32 + dr < cn) {
+            for (int k = dc; k < 32; k++) acc = fmaf(sL[(32 + dr) * SL64 + k], sL[k * SL64 + dc], acc);
+        }
+        sT[idx] = acc;
+    }
+    __syncthreads();
+    // Step 3b: M_bot = -M_bot_diag @ T_bot (32x32)
+    for (int idx = tid; idx < 1024; idx += 128) {
+        const int dr = idx >> 5, dc = idx & 31;
+        float acc = 0.f;
+        if (32 + dr < cn) {
+            for (int k = 0; k <= dr; k++) acc = fmaf(-sL[(32 + dr) * SL64 + 32 + k], sT[k * 32 + dc], acc);
+        }
+        sL[(32 + dr) * SL64 + dc] = acc;
+    }
+    __syncthreads();
+    for (int i = tid; i < 64 * 64; i += 128) {
+        const int r = i >> 6, c = i & 63;
+        sM[r * S64 + c] = __float2bfloat16_rn(sL[r * SL64 + c]);
     }
     __syncthreads();
     // Phase 2: sKT[0..18432) and sVT[18432..36864) reuse sK+sL without touching sM[36864..46080)!
