@@ -591,6 +591,54 @@ extern "C" __global__ void __launch_bounds__(256) moe_topk_b(const float* __rest
         dn_tab[r * MOE_TOPK + t]               = MatTab{e.dc, e.ds, act + (size_t)r * MOE_ACT_TOT + t * MOE_I, dn_out + ((size_t)r * MOE_NSLOTS + t) * D, e.wd, 0};
     }
 }
+// Fused moe_topk_b + 16-point Walsh-Hadamard Transform (H_16) on mixed [M][D] -> mixed_h16 [M][D] (zero extra kernel launch!)
+extern "C" __global__ void __launch_bounds__(256) moe_topk_h16_b(const float* __restrict__ logits, const float* __restrict__ shared_logit,
+        const ExpPtr* __restrict__ ep, const bf16* __restrict__ mixed, bf16* __restrict__ mixed_h16,
+        float* __restrict__ gu_out, const bf16* __restrict__ act, float* __restrict__ dn_out,
+        MatTab* __restrict__ gu_tab, MatTab* __restrict__ dn_tab, float* __restrict__ wts, int* __restrict__ ids_out) { PDL_ENTRY
+    __shared__ float v[MOE_NE];
+    __shared__ int sel[MOE_TOPK];
+    __shared__ float sl[MOE_TOPK];
+    __shared__ float wv[8]; __shared__ int wi[8];
+    const int t = threadIdx.x, r = blockIdx.x;
+    v[t] = logits[r * MOE_NE + t];
+    __syncthreads();
+    for (int k = 0; k < MOE_TOPK; k++) {
+        float bv = v[t]; int bi = t;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, o); int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((t & 31) == 0) { wv[t >> 5] = bv; wi[t >> 5] = bi; }
+        __syncthreads();
+        if (t == 0) {
+            float b = wv[0]; int i0 = wi[0];
+            for (int w = 1; w < 8; w++) if (wv[w] > b || (wv[w] == b && wi[w] < i0)) { b = wv[w]; i0 = wi[w]; }
+            sel[k] = i0; sl[k] = b; v[i0] = -INFINITY;
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        const float mx = sl[0];
+        float sum = 0.f;
+        for (int k = 0; k < MOE_TOPK; k++) sum += expf(sl[k] - mx);
+        for (int k = 0; k < MOE_TOPK; k++) { wts[r * MOE_NSLOTS + k] = bfr(expf(sl[k] - mx) / sum); ids_out[r * MOE_TOPK + k] = sel[k]; }
+        wts[r * MOE_NSLOTS + MOE_TOPK] = bfr(sigm(bfr(shared_logit[r])));
+    }
+    const bf16* src = mixed + (size_t)r * D;
+    bf16* dst = mixed_h16 + (size_t)r * D;
+    const int hlane = t & 15;
+#pragma unroll
+    for (int off = 0; off < D; off += 256) {
+        float x = __bfloat162float(src[off + t]);
+#pragma unroll
+        for (int mask = 1; mask < 16; mask <<= 1) {
+            float o = __shfl_xor_sync(0xffffffffu, x, mask);
+            x = (hlane & mask) ? (o - x) : (x + o);
+        }
+        dst[off + t] = __float2bfloat16_rn(x * 0.25f);
+    }
+}
 // grid ((4608+255)/256, M): gu [M][8192], act [M][4096], sg/su [M][512], sact [M][512]
 extern "C" __global__ void moe_swiglu_b(const float* __restrict__ gu, bf16* __restrict__ act, const float* __restrict__ sg, const float* __restrict__ su, bf16* __restrict__ sact, int gbf) { PDL_ENTRY 
     const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
@@ -606,6 +654,44 @@ extern "C" __global__ void moe_swiglu_b(const float* __restrict__ gu, bf16* __re
         const float g = bfr(sg[r * MOE_I + c]), u = bfr(su[r * MOE_I + c]);
         sact[r * MOE_I + c] = __float2bfloat16_rn(bfr(g / (expf(-g) + 1.0f)) * u);
     }
+}
+
+// Fused SwiGLU + 16-point Walsh-Hadamard Transform (H_16) on routed expert activations (zero extra launch/memory!)
+extern "C" __global__ void moe_swiglu_h16_b(const float* __restrict__ gu, bf16* __restrict__ act, const float* __restrict__ sg, const float* __restrict__ su, bf16* __restrict__ sact, int gbf) { PDL_ENTRY
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    const bf16* gub = reinterpret_cast<const bf16*>(gu) + (size_t)r * MOE_GU_TOT;
+    gu += (size_t)r * MOE_GU_TOT;
+    if (i < MOE_ACT_TOT) {
+        const int t = i / MOE_I, c = i % MOE_I;
+        const float g = gbf ? ld(gub + (2 * t) * MOE_I + c) : bfr(gu[(2 * t) * MOE_I + c]);
+        const float u = gbf ? ld(gub + (2 * t + 1) * MOE_I + c) : bfr(gu[(2 * t + 1) * MOE_I + c]);
+        float v = __bfloat162float(__float2bfloat16_rn(bfr(g / (1.0f + expf(-g))) * u));
+        const int lane = threadIdx.x & 15;
+#pragma unroll
+        for (int mask = 1; mask < 16; mask <<= 1) {
+            float o = __shfl_xor_sync(0xffffffffu, v, mask);
+            v = (lane & mask) ? (o - v) : (v + o);
+        }
+        act[(size_t)r * MOE_ACT_TOT + i] = __float2bfloat16_rn(v * 0.25f);
+    } else if (i < MOE_SWIGLU_TOT) {
+        const int c = i - MOE_ACT_TOT;
+        const float g = bfr(sg[r * MOE_I + c]), u = bfr(su[r * MOE_I + c]);
+        sact[r * MOE_I + c] = __float2bfloat16_rn(bfr(g / (expf(-g) + 1.0f)) * u);
+    }
+}
+
+// 16-point Walsh-Hadamard Transform (H_16) in half-warp registers on BF16 tensor [M, K] (K multiple of 16)
+extern "C" __global__ void h16_bf16_b(const bf16* __restrict__ src, bf16* __restrict__ dst, int n) { PDL_ENTRY
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = __bfloat162float(src[i]);
+    const int lane = threadIdx.x & 15;
+#pragma unroll
+    for (int mask = 1; mask < 16; mask <<= 1) {
+        float o = __shfl_xor_sync(0xffffffffu, v, mask);
+        v = (lane & mask) ? (o - v) : (v + o);
+    }
+    dst[i] = __float2bfloat16_rn(v * 0.25f);
 }
 
 // ---------------- PLE (layer 1), sequential over a segment; tail per slot [9][SD] ----------------

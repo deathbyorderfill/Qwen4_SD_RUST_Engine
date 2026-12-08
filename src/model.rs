@@ -92,6 +92,10 @@ struct Layer {
     su: Lin,
     sd: Lin,
     experts: DBuf,
+    gu_fmt: usize,
+    dn_fmt: usize,
+    gu_h16: bool,
+    dn_h16: bool,
 }
 struct Ple {
     key: u64,
@@ -123,6 +127,8 @@ pub struct Model {
     _d: Device,
     pub view: View,
     _w: Weights,
+    _lm20_bufs: Vec<DBuf>,
+    use_h16: bool,
     s: Stream,
     layers: Vec<Layer>,
     ple: Ple,
@@ -157,7 +163,7 @@ struct Kb {
     gwy_prep: Func, gwy_recur: Func,
     attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_direct: Func, attn_comb: Func,
     qprep: Func, qpool: Func, qsel: Func, qscore_tc: Func, qscore_graph: Func, qtopk: Func,
-    topk: Func, swiglu: Func, ple: Func, ple_commit: Func, pleg: Func,
+    topk: Func, topk_h16: Func, swiglu: Func, swiglu_h16: Func, ple: Func, ple_commit: Func, pleg: Func,
     gather: Func, argmax: Func, skred: Func, tk64_p1: Func, tk64_p2: Func,
     rms: Func, addst: Func, gsd: Func, btab: Func, amaxp: Func,
 }
@@ -167,7 +173,7 @@ struct LayerSlots {
     snap_conv: Option<DBuf>, snap_st: Option<DBuf>,
 }
 pub struct Bb {
-    h: DBuf, normed: DBuf, dn: DBuf, act256: DBuf, inj_a: DBuf, inj_m: DBuf, up: DBuf, mixed: DBuf,
+    h: DBuf, normed: DBuf, dn: DBuf, act256: DBuf, inj_a: DBuf, inj_m: DBuf, up: DBuf, mixed: DBuf, mixed_h16: DBuf,
     p_qkv: DBuf, z: DBuf, ba: DBuf, gact: DBuf, gout: DBuf, branch: DBuf, sd_out: DBuf,
     qg: DBuf, kf: DBuf, vf: DBuf, qout: DBuf, gated: DBuf,
     rlog: DBuf, slog: DBuf, gu_out: DBuf, eact: DBuf, dn_out: DBuf, wts: DBuf, ids: DBuf, gu_tab: DBuf, dn_tab: DBuf,
@@ -259,8 +265,31 @@ impl Model {
         let fp4_edge_mx8 = env_bool("FERRITE_FP4_EDGE_MX8", false);
         let hc_mx8 = env_bool("FERRITE_HC_MX8", true);
         let hc_perm = env_bool("FERRITE_HC_UPPERM", true);
+        let allow_h16 = env_bool("FERRITE_MOE_H16", true);
+        let mut is_any_lm20 = false;
+        let mut layer_gu_fmt = vec![crate::tc::FP4; nl];
+        let mut layer_dn_fmt = vec![crate::tc::FP4; nl];
+        let mut layer_lm20 = vec![false; nl];
+        for li in 0..nl {
+            let gu_wk = v.info(&format!("model.language_model.layers.{li}.mlp.experts.0.gate_proj.weight"))
+                .and_then(|ti| if ti.shape.len() == 2 { Some(ti.shape[1]) } else { None }).unwrap_or(0);
+            let gu_sk = v.info(&format!("model.language_model.layers.{li}.mlp.experts.0.gate_proj.weight_scale"))
+                .and_then(|ti| if ti.shape.len() == 2 { Some(ti.shape[1]) } else { None }).unwrap_or(0);
+            let dn_wk = v.info(&format!("model.language_model.layers.{li}.mlp.experts.0.down_proj.weight"))
+                .and_then(|ti| if ti.shape.len() == 2 { Some(ti.shape[1]) } else { None }).unwrap_or(0);
+            let dn_sk = v.info(&format!("model.language_model.layers.{li}.mlp.experts.0.down_proj.weight_scale"))
+                .and_then(|ti| if ti.shape.len() == 2 { Some(ti.shape[1]) } else { None }).unwrap_or(0);
+            if gu_wk == D / 4 && gu_sk == D / 8 { layer_gu_fmt[li] = crate::tc::FP2D8; }
+            if dn_wk == MOE_I / 4 && dn_sk == MOE_I / 8 { layer_dn_fmt[li] = crate::tc::FP2D8; }
+            if gu_wk == D / 4 && gu_sk == D / 16 { layer_lm20[li] = true; is_any_lm20 = true; }
+        }
+        let is_lm20 = is_any_lm20;
+        let n_gu_fp2 = layer_gu_fmt.iter().filter(|&&f| f == crate::tc::FP2D8).count();
+        let n_dn_fp2 = layer_dn_fmt.iter().filter(|&&f| f == crate::tc::FP2D8).count();
+        let use_h16 = (n_gu_fp2 > 0 || n_dn_fp2 > 0) && allow_h16;
         let is_temp = |n: &str| {
             if !n.starts_with("model.language_model.") || !n.ends_with(".weight") { return false; }
+            if is_lm20 && n.contains(".mlp.experts.") { return true; }
             if hc_mx8 && (n.ends_with(".input_mix_weight_down.weight") || n.ends_with(".input_mix_weight_up.weight")) { return true; }
             if hc_perm && n.ends_with(".input_mix_weight_up.weight") { return true; }
             if (dense_mx8 || fp4_qkv) && n.ends_with(".linear_attn.in_proj_qkv.weight") { return true; }
@@ -286,6 +315,10 @@ impl Model {
             up_perm_bf: None,
         };
         let mut layers = Vec::with_capacity(nl);
+        let mut lm20_bufs: Vec<DBuf> = Vec::new();
+        let lm20_mod = if is_lm20 { Some(Module::load(cuda::cubin("basic"))?) } else { None };
+        let lm20_fn = if let Some(ref m) = lm20_mod { Some(m.func("lm20_to_nvfp4")?) } else { None };
+        let t_lm20 = Instant::now();
         for li in 0..nl {
             let pre = format!("model.language_model.layers.{li}");
             let allow_fp4 = !fp4_edge_mx8 || (li >= 4 && li + 4 < nl);
@@ -316,15 +349,46 @@ impl Model {
                 }
             };
             let mut ex = Vec::with_capacity(MOE_NE);
-            for e in 0..MOE_NE {
-                let ep = format!("{pre}.mlp.experts.{e}");
-                let sc = |m: &str| v.f32_scalar(&format!("{ep}.{m}.weight_scale_2")).unwrap();
-                ex.push(ExpPtr {
-                    gc: p(&format!("{ep}.gate_proj.weight")), gs: p(&format!("{ep}.gate_proj.weight_scale")),
-                    uc: p(&format!("{ep}.up_proj.weight")),   us: p(&format!("{ep}.up_proj.weight_scale")),
-                    dc: p(&format!("{ep}.down_proj.weight")), ds: p(&format!("{ep}.down_proj.weight_scale")),
-                    wg: sc("gate_proj"), wu: sc("up_proj"), wd: sc("down_proj"), pad: 0.0,
-                });
+            if let Some(ref f_exp) = lm20_fn {
+                let n2 = (MOE_I * D / 4) as usize;
+                let n4 = (MOE_I * D / 2) as usize;
+                let lbuf = DBuf::new(MOE_NE * 3 * n4)?;
+                for e in 0..MOE_NE {
+                    let ep = format!("{pre}.mlp.experts.{e}");
+                    let sc = |m: &str| v.f32_scalar(&format!("{ep}.{m}.weight_scale_2")).unwrap();
+                    let base = lbuf.ptr + (e * 3 * n4) as u64;
+                    let (dg, du, dd) = (base, base + n4 as u64, base + (2 * n4) as u64);
+                    let (sg, su, sd) = (
+                        p(&format!("{ep}.gate_proj.weight")),
+                        p(&format!("{ep}.up_proj.weight")),
+                        p(&format!("{ep}.down_proj.weight")),
+                    );
+                    let nb = n2 as u64;
+                    let grid = ((n2 as u32 + 255) / 256).min(1024);
+                    unsafe {
+                        f_exp.launch((grid, 1, 1), (256, 1, 1), 0, s.s, &mut args![sg, dg, nb])?;
+                        f_exp.launch((grid, 1, 1), (256, 1, 1), 0, s.s, &mut args![su, du, nb])?;
+                        f_exp.launch((grid, 1, 1), (256, 1, 1), 0, s.s, &mut args![sd, dd, nb])?;
+                    }
+                    ex.push(ExpPtr {
+                        gc: dg, gs: p(&format!("{ep}.gate_proj.weight_scale")),
+                        uc: du, us: p(&format!("{ep}.up_proj.weight_scale")),
+                        dc: dd, ds: p(&format!("{ep}.down_proj.weight_scale")),
+                        wg: sc("gate_proj"), wu: sc("up_proj"), wd: sc("down_proj"), pad: 0.0,
+                    });
+                }
+                lm20_bufs.push(lbuf);
+            } else {
+                for e in 0..MOE_NE {
+                    let ep = format!("{pre}.mlp.experts.{e}");
+                    let sc = |m: &str| v.f32_scalar(&format!("{ep}.{m}.weight_scale_2")).unwrap();
+                    ex.push(ExpPtr {
+                        gc: p(&format!("{ep}.gate_proj.weight")), gs: p(&format!("{ep}.gate_proj.weight_scale")),
+                        uc: p(&format!("{ep}.up_proj.weight")),   us: p(&format!("{ep}.up_proj.weight_scale")),
+                        dc: p(&format!("{ep}.down_proj.weight")), ds: p(&format!("{ep}.down_proj.weight_scale")),
+                        wg: sc("gate_proj"), wu: sc("up_proj"), wd: sc("down_proj"), pad: 0.0,
+                    });
+                }
             }
             let sh_fp4 = shared_fp4 && allow_fp4;
             let (sg, su, sd) = (
@@ -332,6 +396,8 @@ impl Model {
                 mk_lin(&format!("{pre}.mlp.shared_expert.up_proj"), dense_mx8, sh_fp4)?,
                 mk_lin(&format!("{pre}.mlp.shared_expert.down_proj"), dense_mx8, sh_fp4)?,
             );
+            let gu_fmt = layer_gu_fmt[li];
+            let dn_fmt = layer_dn_fmt[li];
             layers.push(Layer {
                 ahc: mk_hc(&format!("{pre}.attn_hyper_connection"), true),
                 mhc: mk_hc(&format!("{pre}.mlp_hyper_connection"), true),
@@ -340,6 +406,10 @@ impl Model {
                 sgate: p(&format!("{pre}.mlp.shared_expert_gate.weight")),
                 sg, su, sd,
                 experts: DBuf::from_slice(&ex)?,
+                gu_fmt,
+                dn_fmt,
+                gu_h16: gu_fmt == crate::tc::FP2D8 && allow_h16,
+                dn_h16: dn_fmt == crate::tc::FP2D8 && allow_h16,
             });
         }
         // PLE (layer 1): 128 FP8 E4M3 shards x [1250028, 128] + scalar F32 weight_scale
@@ -403,6 +473,10 @@ impl Model {
                 su: Lin::bf16(&w, &format!("{pre}.mlp.shared_expert.up_proj"))?,
                 sd: Lin::bf16(&w, &format!("{pre}.mlp.shared_expert.down_proj"))?,
                 experts: DBuf::from_slice(&ex)?,
+                gu_fmt: crate::tc::BF16,
+                dn_fmt: crate::tc::BF16,
+                gu_h16: false,
+                dn_h16: false,
             };
             let ep4 = if env_bool("FERRITE_MTP_FP4", true) {
                 let t0 = Instant::now();
@@ -478,8 +552,12 @@ impl Model {
         if dense_mx8 || dense_fp4 || head_mx8 || head_fp4 || shared_fp4 || hc_mx8 || fp4_out || fp4_z || fp4_qkv || fp4_attn {
             eprintln!("ferrite: load-time quant dense_mx8={dense_mx8} fp4(out={fp4_out},z={fp4_z},qkv={fp4_qkv},attn={fp4_attn},sh={shared_fp4},edge_mx8={fp4_edge_mx8}) head(mx8={head_mx8},fp4={head_fp4},margin={head_margin}) hc_mx8={hc_mx8} hc_perm={hc_perm} (freed {:.2} GiB dead BF16)", freed_temp as f64 / 1073741824.0);
         }
-        eprintln!("ferrite: Model::load complete in {:.2} s (ple_gpu={ple_gpu}, mtp={want_mtp})", t_load.elapsed().as_secs_f64());
-        Ok(Model { _d: d, view: v, _w: w, s, layers, ple, embed, fin, lm_head, lm_head_fp4, head_margin, inv_freq, bat: None, mtp, dflash: None })
+        if is_lm20 {
+            s.sync()?;
+            eprintln!("ferrite: expanded NVFP2 lm20 experts -> bit-exact E2M1 ({nl} layers) in {:.2} s", t_lm20.elapsed().as_secs_f64());
+        }
+        eprintln!("ferrite: Model::load complete in {:.2} s (ple_gpu={ple_gpu}, mtp={want_mtp}, fp2d8_gu={n_gu_fp2}/{nl}, fp2d8_dn={n_dn_fp2}/{nl}, h16={use_h16}, lm20={is_lm20})", t_load.elapsed().as_secs_f64());
+        Ok(Model { _d: d, view: v, _w: w, _lm20_bufs: lm20_bufs, use_h16, s, layers, ple, embed, fin, lm_head, lm_head_fp4, head_margin, inv_freq, bat: None, mtp, dflash: None })
     }
 
     pub fn enable_batch(&mut self, nslot: usize, maxpos: usize, mmax: usize) -> R<()> {
@@ -504,7 +582,7 @@ impl Model {
             gwy_prep: f("gdn_wy_prep_b")?, gwy_recur: f("gdn_wy_recur_b")?,
             attn_prep: f("attn_prep_b")?, attn: f("attn_b")?, attn_tc: f("attn_tc_b")?, attn_tc_direct: f("attn_tc_direct_b")?, attn_comb: f("attn_tc_combine_b")?,
             qprep: f("qsa_prep_b")?, qpool: f("qsa_pool_b")?, qsel: f("qsa_select_b")?, qscore_tc: f("qsa_score_tc_b")?, qscore_graph: f("qsa_score_graph_b")?, qtopk: f("qsa_topk512_b")?,
-            topk: f("moe_topk_b")?, swiglu: f("moe_swiglu_b")?, ple: f("ple_apply_b")?, ple_commit: f("ple_commit_b")?, pleg: f("ple_gather_b")?,
+            topk: f("moe_topk_b")?, topk_h16: f("moe_topk_h16_b")?, swiglu: f("moe_swiglu_b")?, swiglu_h16: f("moe_swiglu_h16_b")?, ple: f("ple_apply_b")?, ple_commit: f("ple_commit_b")?, pleg: f("ple_gather_b")?,
             gather: f("gather_rows")?, argmax: f("argmax_b")?, skred: f("splitk_reduce")?,
             tk64_p1: f("target_topk64_p1")?, tk64_p2: f("target_topk64_p2")?,
             rms: f("rmsnorm_rows")?, addst: f("mtp_add_streams")?, gsd: f("gather_sd")?, btab: f("bf16_tab_gemv")?, amaxp: f("argmax_p")?,
@@ -548,7 +626,7 @@ impl Model {
         let has_mtp = self.mtp.is_some();
         let b = Bb {
             h: z(mm * SD * 2)?, normed: z(mm * SD * 2)?, dn: z(mm * HC_DN * 4)?, act256: z(mm * HC_R * 2)?,
-            inj_a: z(mm * 16)?, inj_m: z(mm * 16)?, up: z(mm * SD * 4)?, mixed: z(mm * D * 2)?,
+            inj_a: z(mm * 16)?, inj_m: z(mm * 16)?, up: z(mm * SD * 4)?, mixed: z(mm * D * 2)?, mixed_h16: z(if self.use_h16 { mm * D * 2 } else { 16 })?,
             p_qkv: z(mm * SD * 2)?, z: z(mm * GDN_VDIM * 2)?, ba: z(mm * GDN_BA * 4)?, gact: z(mm * SD * 2)?,
             gout: z(mm * GDN_VDIM * 2)?, branch: z(mm * D * 2)?, sd_out: z(mm * D * 2)?,
             qg: z(mm * ATTN_QG * 2)?, kf: z(mm * 512 * 4)?, vf: z(mm * 512 * 4)?,
@@ -1187,21 +1265,27 @@ impl Model {
                     (l.sg.fmt, l.sg.w, l.sg.sc, l.sg.ws2, MOE_I, b.sgo.ptr, MOE_I),
                     (l.su.fmt, l.su.w, l.su.sc, l.su.ws2, MOE_I, b.suo.ptr, MOE_I),
                 ], b.mixed.ptr, D, D, m)?;
-                let (rl, sl, ep, mx, guo, ea, dno, gtab, dtab, wt, ids) = (
-                    b.rlog.ptr, b.slog.ptr, l.experts.ptr, b.mixed.ptr, b.gu_out.ptr, b.eact.ptr, b.dn_out.ptr,
+                let (rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids) = (
+                    b.rlog.ptr, b.slog.ptr, l.experts.ptr, b.mixed.ptr, b.mixed_h16.ptr, b.gu_out.ptr, b.eact.ptr, b.dn_out.ptr,
                     0u64, 0u64, b.wts.ptr, b.ids.ptr,
                 );
-                launch(&kb.topk, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, guo, ea, dno, gtab, dtab, wt, ids])?;
+                if l.gu_h16 {
+                    launch(&kb.topk_h16, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids])?;
+                } else {
+                    launch(&kb.topk, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, guo, ea, dno, gtab, dtab, wt, ids])?;
+                }
                 self.mark("router")?;
-                let tc = bt.tc.as_ref().ok_or("Qwen4 NVFP4 routed MoE requires FERRITE_TC=1")?;
+                let tc = bt.tc.as_ref().ok_or("Qwen4 routed MoE requires FERRITE_TC=1")?;
                 tc.moe_group(b.ids.ptr, m * MOE_TOPK, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, s)?;
-                tc.moe(true, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx, guo, m, s)?;
+                let mx_moe = if l.gu_h16 { mxh } else { mx };
+                tc.moe_f(l.gu_fmt, true, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, guo, m, s)?;
                 self.mark("exp_gu")?;
                 let (sgo, suo, sact) = (b.sgo.ptr, b.suo.ptr, b.sact.ptr);
                 let gbf: i32 = tc.bf16out as i32;
-                launch2(&kb.swiglu, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
+                let sw_fn = if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
+                launch2(sw_fn, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
                 self.mark("swiglu")?;
-                tc.moe(false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                tc.moe_f(l.dn_fmt, false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
                 self.mark("exp_dn")?;
                 self.glin(&l.sd, b.sact.ptr, MOE_I, b.sd_out.ptr, D | crate::tc::BF16_OUT, m)?;
                 self.mark("shared")?;

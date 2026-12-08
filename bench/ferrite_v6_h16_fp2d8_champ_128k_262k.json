@@ -1,0 +1,177 @@
+{
+  "config": {
+    "base": "http://127.0.0.1:30000",
+    "model": "qwen4",
+    "contexts": [
+      1024,
+      131072,
+      262144
+    ],
+    "tasks": [
+      "coding",
+      "prose",
+      "editing"
+    ],
+    "max_tokens": 512,
+    "thinking": false,
+    "concurrency": [
+      4,
+      8
+    ],
+    "out": "bench/ferrite_v6_h16_fp2d8_champ_128k_262k.json"
+  },
+  "chars_per_token": 4.087241625089095,
+  "runs": [
+    {
+      "prompt_tokens": 188,
+      "completion_tokens": 512,
+      "ttft_s": 0.108,
+      "decode_s": 3.243,
+      "total_s": 3.35,
+      "prefill_tps": 1748.8,
+      "decode_tps": 157.6,
+      "e2e_tps": 152.8,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2014 Thread-safe, sharded LRU + TTL cache with single-flight deduplication.\"\"\"  from __future__ import annotations  import threading ",
+      "target_ctx": 1024,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 147,
+      "completion_tokens": 512,
+      "ttft_s": 0.097,
+      "decode_s": 5.626,
+      "total_s": 5.723,
+      "prefill_tps": 1509.8,
+      "decode_tps": 90.8,
+      "e2e_tps": 89.5,
+      "finish_reason": "length",
+      "preview": "# Hybrid Attention Architectures for Long-Context Software Engineering Agents: A Technical Comparison  ## The Memory-Bandwidth Wall in Decode  When a software e",
+      "target_ctx": 1024,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 736,
+      "completion_tokens": 512,
+      "ttft_s": 0.223,
+      "decode_s": 2.451,
+      "total_s": 2.674,
+      "prefill_tps": 3294.4,
+      "decode_tps": 208.5,
+      "e2e_tps": 191.4,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\"  import heapq import itertools import random import threading import time f",
+      "target_ctx": 1024,
+      "task": "editing",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 130282,
+      "completion_tokens": 512,
+      "ttft_s": 33.605,
+      "decode_s": 3.05,
+      "total_s": 36.655,
+      "prefill_tps": 3876.9,
+      "decode_tps": 167.5,
+      "e2e_tps": 14.0,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2014 Thread-safe, sharded LRU + TTL cache with single-flight deduplication.\"\"\"  from __future__ import annotations  import threading ",
+      "target_ctx": 131072,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 131061,
+      "completion_tokens": 512,
+      "ttft_s": 33.923,
+      "decode_s": 5.58,
+      "total_s": 39.503,
+      "prefill_tps": 3863.5,
+      "decode_tps": 91.6,
+      "e2e_tps": 13.0,
+      "finish_reason": "length",
+      "preview": "# Hybrid Linear-Attention and Sparse Full-Attention Architectures for Long-Context Software Engineering Agents  The emergence of hybrid transformer architecture",
+      "target_ctx": 131072,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 131599,
+      "completion_tokens": 512,
+      "ttft_s": 34.747,
+      "decode_s": 2.62,
+      "total_s": 37.366,
+      "prefill_tps": 3787.4,
+      "decode_tps": 195.1,
+      "e2e_tps": 13.7,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\" import heapq import itertools import random import threading import time fr",
+      "target_ctx": 131072,
+      "task": "editing",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 261321,
+      "completion_tokens": 512,
+      "ttft_s": 71.262,
+      "decode_s": 3.99,
+      "total_s": 75.252,
+      "prefill_tps": 3667.0,
+      "decode_tps": 128.1,
+      "e2e_tps": 6.8,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2014 Thread-safe, sharded LRU + TTL cache with single-flight deduplication.\"\"\"  from __future__ import annotations  import threading ",
+      "target_ctx": 262144,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 261022,
+      "completion_tokens": 512,
+      "ttft_s": 70.628,
+      "decode_s": 6.246,
+      "total_s": 76.873,
+      "prefill_tps": 3695.7,
+      "decode_tps": 81.8,
+      "e2e_tps": 6.7,
+      "finish_reason": "length",
+      "preview": "# Hybrid Linear-Attention and Sparse Full-Attention Architectures for Long-Context Software Engineering Agents  ## The Decode Bottleneck and Memory Bandwidth  W",
+      "target_ctx": 262144,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 260199,
+      "completion_tokens": 512,
+      "ttft_s": 70.627,
+      "decode_s": 2.856,
+      "total_s": 73.483,
+      "prefill_tps": 3684.1,
+      "decode_tps": 178.9,
+      "e2e_tps": 7.0,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\" import heapq import itertools import random import threading import time fr",
+      "target_ctx": 262144,
+      "task": "editing",
+      "status": "ok"
+    }
+  ],
+  "concurrency": [
+    {
+      "concurrency": 4,
+      "wall_s": 9.29,
+      "total_out_tokens": 2048,
+      "agg_out_tps": 220.5,
+      "per_stream_decode_tps": 82.5
+    },
+    {
+      "concurrency": 8,
+      "wall_s": 16.54,
+      "total_out_tokens": 4096,
+      "agg_out_tps": 247.6,
+      "per_stream_decode_tps": 51.9
+    }
+  ]
+}

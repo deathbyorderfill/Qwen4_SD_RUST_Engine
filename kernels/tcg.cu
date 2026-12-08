@@ -53,11 +53,24 @@ __device__ __forceinline__ uint32_t e4m3x2bf(uint32_t c, float sc) {
     return *reinterpret_cast<uint32_t*>(&r);
 }
 __device__ __forceinline__ uint32_t fp4x2(uint32_t c) { return e2m1bf(c & 15u) | (e2m1bf((c >> 4) & 15u) << 16); }
+// Positive FP8 E4M3 byte (0..126) -> BF16 bits: normal (b>=8) is 1 shift + 1 add!
+__device__ __forceinline__ uint32_t e4m3_pos_bf(uint32_t b) {
+    if (b >= 8u) return (b << 4) + 0x3C00u;
+    if (b == 0u) return 0u;
+    return (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(float(b) * (1.0f / 512.0f)));
+}
+// Native NVFP2-Dual-G8 pre-scaled decode: 2 codes (4 bits) -> bf16x2 using pre-scaled {lo, hi} + sign bit (zero hmul2u!)
+__device__ __forceinline__ uint32_t dual2x2_ps(uint32_t c, uint32_t lo, uint32_t hi) {
+    uint32_t v0 = ((c & 1u) ? hi : lo) | ((c & 2u) << 14);
+    uint32_t v1 = ((c & 4u) ? hi : lo) | ((c & 8u) << 12);
+    return v0 | (v1 << 16);
+}
 
-// FMT 0 bf16 [N][K]; FMT 1 NVFP4 codes [N][K/2] + scales [N][K/16]; FMT 3 MXFP8 codes [N][K] + e8m0 scales [N][K/32].
+// FMT 0 bf16 [N][K]; FMT 1 NVFP4 codes [N][K/2] + scales [N][K/16];
+// FMT 2 NVFP2-Dual-G8 codes [N][K/4] + dual-cb e4m3 scales [N][K/8]; FMT 3 MXFP8 codes [N][K] + e8m0 scales [N][K/32].
 template <int FMT, int R>
 struct WRaw {
-    static constexpr int NW = FMT == 0 ? R / 2 : (FMT == 1 ? R / 8 : R / 4);
+    static constexpr int NW = FMT == 0 ? R / 2 : (FMT == 1 ? R / 8 : (FMT == 2 ? R / 16 : R / 4));
     uint32_t ca[NW], cb[NW], sa, sb;
     __device__ __forceinline__ void load_sm(const uint8_t* Wsm, const uint8_t* Ssm, int wrb, int srb, int rA, int rB, int t) {
         if (FMT == 0) {
@@ -81,6 +94,14 @@ struct WRaw {
                 sa |= (uint32_t)Ssm[rA * srb + grp] << (8 * i);
                 sb |= (uint32_t)Ssm[rB * srb + grp] << (8 * i);
             }
+        } else if (FMT == 2) {
+            const uint8_t* pa = Wsm + rA * wrb + ((t * R) >> 2); const uint8_t* pb = Wsm + rB * wrb + ((t * R) >> 2);
+            if (NW == 2) { const uint2 x = *reinterpret_cast<const uint2*>(pa), y = *reinterpret_cast<const uint2*>(pb); ca[0] = x.x; ca[1] = x.y; cb[0] = y.x; cb[1] = y.y; }
+            else { ca[0] = *reinterpret_cast<const uint32_t*>(pa); cb[0] = *reinterpret_cast<const uint32_t*>(pb); }
+            constexpr int NS = R / 8;
+            const uint8_t* s_a = Ssm + rA * srb + ((t * R) >> 3); const uint8_t* s_b = Ssm + rB * srb + ((t * R) >> 3);
+            if (NS == 4) { sa = *reinterpret_cast<const uint32_t*>(s_a); sb = *reinterpret_cast<const uint32_t*>(s_b); }
+            else { sa = *reinterpret_cast<const unsigned short*>(s_a); sb = *reinterpret_cast<const unsigned short*>(s_b); }
         } else {
             const uint8_t* pa = Wsm + rA * wrb + ((t * R) >> 1); const uint8_t* pb = Wsm + rB * wrb + ((t * R) >> 1);
             if (NW == 4) { const uint4 x = *reinterpret_cast<const uint4*>(pa), y = *reinterpret_cast<const uint4*>(pb); ca[0] = x.x; ca[1] = x.y; ca[2] = x.z; ca[3] = x.w; cb[0] = y.x; cb[1] = y.y; cb[2] = y.z; cb[3] = y.w; }
@@ -117,6 +138,15 @@ struct WRaw {
                 sa |= lds1(Ws + (size_t)rA * (K >> 5) + grp) << (8 * i);
                 sb |= lds1(Ws + (size_t)rB * (K >> 5) + grp) << (8 * i);
             }
+        } else if (FMT == 2) {
+            const uint8_t* pa = W + (size_t)rA * (K >> 2) + (k >> 2);
+            const uint8_t* pb = W + (size_t)rB * (K >> 2) + (k >> 2);
+            if (NW == 2) { uint2 x = ldw8(pa), y = ldw8(pb); ca[0] = x.x; ca[1] = x.y; cb[0] = y.x; cb[1] = y.y; }
+            else { ca[0] = lds4(pa); cb[0] = lds4(pb); }
+            const uint8_t* s_a = Ws + (size_t)rA * (K >> 3) + (k >> 3);
+            const uint8_t* s_b = Ws + (size_t)rB * (K >> 3) + (k >> 3);
+            constexpr int NS = R / 8;
+            if (NS == 4) { sa = lds4(s_a); sb = lds4(s_b); } else { sa = lds2(s_a); sb = lds2(s_b); }
         } else {
             const uint8_t* pa = W + (size_t)rA * (K >> 1) + (k >> 1);
             const uint8_t* pb = W + (size_t)rB * (K >> 1) + (k >> 1);
@@ -144,6 +174,23 @@ struct WFrag {
                 const float sA = __uint_as_float(((w.sa >> (8 * i)) & 0xffu) << 23), sB = __uint_as_float(((w.sb >> (8 * i)) & 0xffu) << 23);
                 a[s][0] = e4m3x2bf(w.ca[s] & 0xffffu, sA);   a[s][1] = e4m3x2bf(w.cb[s] & 0xffffu, sB);
                 a[s][2] = e4m3x2bf(w.ca[s] >> 16, sA);       a[s][3] = e4m3x2bf(w.cb[s] >> 16, sB);
+            }
+        } else if (FMT == 2) {
+            // Bit-exact integer E4M3->BF16 + lo = s - 0x80 + 1 packed hmul2u for {hiA, hiB} per group of 8!
+#pragma unroll
+            for (int grp = 0; grp < R / 8; grp++) {
+                const uint32_t sba = (w.sa >> (8 * grp)) & 0xffu, sbb = (w.sb >> (8 * grp)) & 0xffu;
+                const uint32_t sA = e4m3_pos_bf(sba & 0x7fu), sB = e4m3_pos_bf(sbb & 0x7fu);
+                const uint32_t loA = sA ? (sA - 0x0080u) : 0u, loB = sB ? (sB - 0x0080u) : 0u;
+                const uint32_t hiM = ((sba & 0x80u) ? 0x4020u : 0x3FC0u) | (((sbb & 0x80u) ? 0x4020u : 0x3FC0u) << 16);
+                const uint32_t hiAB = hmul2u(sA | (sB << 16), hiM);
+                const uint32_t hiA = hiAB & 0xffffu, hiB = hiAB >> 16;
+                const uint32_t wca = w.ca[grp >> 1] >> (16 * (grp & 1)), wcb = w.cb[grp >> 1] >> (16 * (grp & 1));
+                const int s0 = 2 * grp, s1 = s0 + 1;
+                a[s0][0] = dual2x2_ps(wca, loA, hiA);       a[s0][1] = dual2x2_ps(wcb, loB, hiB);
+                a[s0][2] = dual2x2_ps(wca >> 4, loA, hiA);  a[s0][3] = dual2x2_ps(wcb >> 4, loB, hiB);
+                a[s1][0] = dual2x2_ps(wca >> 8, loA, hiA);  a[s1][1] = dual2x2_ps(wcb >> 8, loB, hiB);
+                a[s1][2] = dual2x2_ps(wca >> 12, loA, hiA); a[s1][3] = dual2x2_ps(wcb >> 12, loB, hiB);
             }
         } else {
 #pragma unroll
@@ -742,6 +789,78 @@ extern "C" __global__ void __launch_bounds__(512) moe_group2(const int* __restri
     for (int p = tid; p < npairs; p += 512) { const int j = atomicAdd(&cur[ids[p]], 1); prs[j] = p; }
 }
 
+// Dedicated streaming R=64 (256 K-elems/iter) FP2D8 warp tile: full 64B ldw16 codes + full 32B ldw8 scales, zero WFrag reg bloat!
+template <int CT, int WT>
+__device__ __forceinline__ void warp_tiles_fp2d8(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, int N, int K, int n0, int k0, int k1,
+                                                 const bf16* const* xc, float (*acc)[CT][4]) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    int rA[WT], rB[WT];
+#pragma unroll
+    for (int w = 0; w < WT; w++) {
+        rA[w] = min(n0 + 16 * w + g, N - 1); rB[w] = min(n0 + 16 * w + g + 8, N - 1);
+#pragma unroll
+        for (int c = 0; c < CT; c++) { acc[w][c][0] = acc[w][c][1] = acc[w][c][2] = acc[w][c][3] = 0.f; }
+    }
+    struct Raw64 { uint4 ca, cb; uint2 sa, sb; };
+    auto load64 = [&](Raw64& dst, int r0, int r1, int kb) {
+        const int k = kb + t * 64;
+        dst.ca = ldw16(W + (size_t)r0 * (K >> 2) + (k >> 2));
+        dst.cb = ldw16(W + (size_t)r1 * (K >> 2) + (k >> 2));
+        dst.sa = ldw8(Ws + (size_t)r0 * (K >> 3) + (k >> 3));
+        dst.sb = ldw8(Ws + (size_t)r1 * (K >> 3) + (k >> 3));
+    };
+    Raw64 cur[WT];
+#pragma unroll
+    for (int w = 0; w < WT; w++) load64(cur[w], rA[w], rB[w], k0);
+    PDL_WAIT;
+#pragma unroll 1
+    for (int kb = k0; kb < k1; kb += 256) {
+        const int k = kb + t * 64;
+        Raw64 nxt[WT];
+        if (kb + 256 < k1) {
+#pragma unroll
+            for (int w = 0; w < WT; w++) load64(nxt[w], rA[w], rB[w], kb + 256);
+#pragma unroll
+            for (int c = 0; c < CT; c++) if (xc[c]) asm volatile("prefetch.global.L1 [%0];" :: "l"(xc[c] + k + 256));
+        }
+#pragma unroll
+        for (int w = 0; w < WT; w++) {
+            const uint32_t ca_a[4] = {cur[w].ca.x, cur[w].ca.y, cur[w].ca.z, cur[w].ca.w};
+            const uint32_t cb_a[4] = {cur[w].cb.x, cur[w].cb.y, cur[w].cb.z, cur[w].cb.w};
+            const uint32_t sa_a[2] = {cur[w].sa.x, cur[w].sa.y};
+            const uint32_t sb_a[2] = {cur[w].sb.x, cur[w].sb.y};
+#pragma unroll
+            for (int grp = 0; grp < 8; grp++) {
+                const uint32_t sba = (sa_a[grp >> 2] >> (8 * (grp & 3))) & 0xffu;
+                const uint32_t sbb = (sb_a[grp >> 2] >> (8 * (grp & 3))) & 0xffu;
+                const uint32_t sA = e4m3_pos_bf(sba & 0x7fu), sB = e4m3_pos_bf(sbb & 0x7fu);
+                const uint32_t loA = sA ? (sA - 0x0080u) : 0u, loB = sB ? (sB - 0x0080u) : 0u;
+                const uint32_t hiM = ((sba & 0x80u) ? 0x4020u : 0x3FC0u) | (((sbb & 0x80u) ? 0x4020u : 0x3FC0u) << 16);
+                const uint32_t hiAB = hmul2u(sA | (sB << 16), hiM);
+                const uint32_t hiA = hiAB & 0xffffu, hiB = hiAB >> 16;
+                const uint32_t wca = ca_a[grp >> 1] >> (16 * (grp & 1));
+                const uint32_t wcb = cb_a[grp >> 1] >> (16 * (grp & 1));
+                const uint32_t a00 = dual2x2_ps(wca, loA, hiA),      a01 = dual2x2_ps(wcb, loB, hiB);
+                const uint32_t a02 = dual2x2_ps(wca >> 4, loA, hiA), a03 = dual2x2_ps(wcb >> 4, loB, hiB);
+                const uint32_t a10 = dual2x2_ps(wca >> 8, loA, hiA), a11 = dual2x2_ps(wcb >> 8, loB, hiB);
+                const uint32_t a12 = dual2x2_ps(wca >> 12, loA, hiA),a13 = dual2x2_ps(wcb >> 12, loB, hiB);
+#pragma unroll
+                for (int c = 0; c < CT; c++) {
+                    if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
+                    uint4 xb = make_uint4(0u, 0u, 0u, 0u);
+                    if (xc[c]) {
+                        asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xb.x), "=r"(xb.y), "=r"(xb.z), "=r"(xb.w) : "l"(xc[c] + k + 8 * grp));
+                    }
+                    mma16816(acc[w][c], a00, a01, a02, a03, xb.x, xb.y);
+                    mma16816(acc[w][c], a10, a11, a12, a13, xb.z, xb.w);
+                }
+            }
+        }
+#pragma unroll
+        for (int w = 0; w < WT; w++) cur[w] = nxt[w];
+    }
+}
+
 // GU = 1: gate+up as N = 1024 (rows < 512 gate, >= 512 up), K = 2048.
 // GU = 0: down as N = 2048, K = 512.
 template <int FMT, int GU, int R, int CT, int WT>
@@ -766,7 +885,8 @@ __device__ __forceinline__ void tc_moe_impl(const ExpPtr* __restrict__ ep, const
             else xc[c] = nullptr;
         }
         float acc[WT][CT][4];
-        warp_tiles<FMT, R, CT, WT>(W, Ws, GU ? Q4_MOE_I : Q4_D, K, nl, 0, K, xc, acc);
+        if (FMT == 2) warp_tiles_fp2d8<CT, WT>(W, Ws, GU ? Q4_MOE_I : Q4_D, K, nl, 0, K, xc, acc);
+        else warp_tiles<FMT, R, CT, WT>(W, Ws, GU ? Q4_MOE_I : Q4_D, K, nl, 0, K, xc, acc);
 #pragma unroll
         for (int c = 0; c < CT; c++) {
 #pragma unroll
@@ -786,6 +906,10 @@ __device__ __forceinline__ void tc_moe_impl(const ExpPtr* __restrict__ ep, const
         const bf16* X, float* Y, int bfo) { PDL_ENTRY  tc_moe_impl<1, GU, 32, CT, WT>(ep, ent, nexp, prs, X, Y, bfo); }
 TCM4(1, 1, 1) TCM4(1, 2, 1) TCM4(1, 4, 1) TCM4(1, 1, 2) TCM4(1, 2, 2) TCM4(1, 4, 2)
 TCM4(0, 1, 1) TCM4(0, 2, 1) TCM4(0, 4, 1) TCM4(0, 1, 2) TCM4(0, 2, 2) TCM4(0, 4, 2)
+#define TCM2(GU, CT, WT) extern "C" __global__ void __launch_bounds__(128) tc_moe2_g##GU##_c##CT##_w##WT(const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, \
+        const bf16* X, float* Y, int bfo) { PDL_ENTRY  tc_moe_impl<2, GU, 32, CT, WT>(ep, ent, nexp, prs, X, Y, bfo); }
+TCM2(1, 1, 1) TCM2(1, 2, 1) TCM2(1, 4, 1) TCM2(1, 1, 2) TCM2(1, 2, 2) TCM2(1, 4, 2)
+TCM2(0, 1, 1) TCM2(0, 2, 1) TCM2(0, 4, 1) TCM2(0, 1, 2) TCM2(0, 2, 2) TCM2(0, 4, 2)
 #define TCM0(GU, CT) extern "C" __global__ void __launch_bounds__(128) tc_moe0_g##GU##_c##CT(const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, \
         const bf16* X, float* Y, int bfo) { PDL_ENTRY  tc_moe_impl<0, GU, 32, CT, 1>(ep, ent, nexp, prs, X, Y, bfo); }
 TCM0(1, 1) TCM0(1, 2) TCM0(1, 4) TCM0(0, 1) TCM0(0, 2) TCM0(0, 4)
@@ -877,15 +1001,16 @@ extern "C" __global__ void __launch_bounds__(256) tc_tmoe4_g1(const ExpPtr* ep, 
 extern "C" __global__ void __launch_bounds__(256) tc_tmoe4_g0(const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, float* Y, int bfo) {
     PDL_ENTRY  tc_tmoe4_impl<0, 32>(ep, ent, nexp, prs, X, Y, bfo); }
 
-// S-stage cp.async pipelined NVFP4 MoE (weights + scales + activations staged in smem): grid (N/128, entries) x 256
-template <int GU, int R, int TOK, int S>
-__device__ __forceinline__ void tc_pmoe4_impl(const ExpPtr* __restrict__ ep, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs,
-                                              const bf16* __restrict__ X, float* __restrict__ Y, int bfo, uint8_t* sm) {
+// S-stage cp.async pipelined NVFP4 (FMT=1) or NVFP2-Dual-G8 (FMT=2) MoE: grid (N/128, entries) x 256
+template <int FMT, int GU, int R, int TOK, int S>
+__device__ __forceinline__ void tc_pmoe_impl(const ExpPtr* __restrict__ ep, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs,
+                                             const bf16* __restrict__ X, float* __restrict__ Y, int bfo, uint8_t* sm) {
     if ((int)blockIdx.y >= *nexp) return;
     constexpr int KI = 4 * R, TS = R + 8, XS = 4 * TS, CT = TOK / 8;
     constexpr int K = GU ? Q4_D : Q4_MOE_I, NIT = K / KI;
     constexpr int BR = 128, NT = 256;
-    constexpr int WRB = KI / 2, SRB = KI / 16;
+    constexpr int WRB = FMT == 2 ? KI / 4 : KI / 2;
+    constexpr int SRB = FMT == 2 ? KI / 8 : KI / 16;
     constexpr int WCB = BR * WRB, WSB = BR * SRB, XB = TOK * XS * 2, STB = WCB + WSB + XB;
     __shared__ int srow[TOK];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -915,10 +1040,10 @@ __device__ __forceinline__ void tc_pmoe4_impl(const ExpPtr* __restrict__ ep, con
             constexpr int CC = WRB / 16;
             for (int i = tid; i < BR * CC; i += NT) {
                 const int r = i / CC, ch = i % CC;
-                cp16(base + r * WRB + ch * 16, W + (size_t)(row_base + r) * (K / 2) + kb / 2 + ch * 16, true);
+                cp16(base + r * WRB + ch * 16, W + (size_t)(row_base + r) * (FMT == 2 ? K / 4 : K / 2) + (FMT == 2 ? kb / 4 : kb / 2) + ch * 16, true);
             }
             if (tid < BR) {
-                const uint8_t* sc = Ws + (size_t)(row_base + tid) * (K / 16) + kb / 16;
+                const uint8_t* sc = Ws + (size_t)(row_base + tid) * (FMT == 2 ? K / 8 : K / 16) + (FMT == 2 ? kb / 8 : kb / 16);
                 if (SRB == 16) cp16(base + WCB + tid * 16, sc, true); else cp8(base + WCB + tid * 8, sc);
             }
             bf16* xb_ = reinterpret_cast<bf16*>(base + WCB + WSB);
@@ -937,9 +1062,9 @@ __device__ __forceinline__ void tc_pmoe4_impl(const ExpPtr* __restrict__ ep, con
             __syncthreads();
             if (it + S - 1 < NIT) stage(it + S - 1, (it + S - 1) % S); else cp_commit();
             const uint8_t* base = sm + (it % S) * STB;
-            WRaw<1, R> w;
+            WRaw<FMT, R> w;
             w.load_sm(base, base + WCB, WRB, SRB, rA, rB, t);
-            WFrag<1, R> wf;
+            WFrag<FMT, R> wf;
             wf.decode(w);
             const bf16* xbase = reinterpret_cast<const bf16*>(base + WCB + WSB) + t * TS;
 #pragma unroll
@@ -971,9 +1096,13 @@ __device__ __forceinline__ void tc_pmoe4_impl(const ExpPtr* __restrict__ ep, con
     }
 }
 #define PMOE4(NAME, GU, S) extern "C" __global__ void __launch_bounds__(256) NAME(const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, float* Y, int bfo) { \
-    PDL_ENTRY extern __shared__ __align__(16) uint8_t psm[]; tc_pmoe4_impl<GU, 32, 32, S>(ep, ent, nexp, prs, X, Y, bfo, psm); }
+    PDL_ENTRY extern __shared__ __align__(16) uint8_t psm[]; tc_pmoe_impl<1, GU, 32, 32, S>(ep, ent, nexp, prs, X, Y, bfo, psm); }
 PMOE4(tc_pmoe4_g1_s2, 1, 2) PMOE4(tc_pmoe4_g1_s3, 1, 3)
 PMOE4(tc_pmoe4_g0_s2, 0, 2) PMOE4(tc_pmoe4_g0_s3, 0, 3)
+#define PMOE2(NAME, GU, S) extern "C" __global__ void __launch_bounds__(256) NAME(const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, float* Y, int bfo) { \
+    PDL_ENTRY extern __shared__ __align__(16) uint8_t psm[]; tc_pmoe_impl<2, GU, 32, 32, S>(ep, ent, nexp, prs, X, Y, bfo, psm); }
+PMOE2(tc_pmoe2_g1_s2, 1, 2) PMOE2(tc_pmoe2_g1_s3, 1, 3)
+PMOE2(tc_pmoe2_g0_s2, 0, 2) PMOE2(tc_pmoe2_g0_s3, 0, 3)
 
 // ---------------- load-time NVFP4 & MXFP8 requant + gather/scatter ----------------
 extern "C" __global__ void __launch_bounds__(256) q4_amax(const bf16* __restrict__ W, size_t mstride, int rows, int K, unsigned* __restrict__ amax) { PDL_ENTRY 

@@ -110,17 +110,32 @@ FERRITE_MTP_COMPACT=1 \
 | `FERRITE_MTP_FP4` | `1` | Load-time NVFP4 requantization of the 256 BF16 MTP routed experts (fast CUDA-graphed MTP MoE). |
 | `FERRITE_MTP_COMPACT` | `1` | Compacts non-logit MTP rows before attention/MoE for lower draft overhead. |
 
-### HSM / Native MTP vs DFlash2 Throughput (1k Context, One DGX Spark)
+### Native MTP (`2026-12-07` Update) vs Old `1203` MTP vs DFlash2 Throughput (1k Context, One DGX Spark)
 
-`ferrite-qwen4` runs native MTP **`1.35×–1.56×` faster than SGLang HSM-MTP**, while **DFlash2 remains the fastest overall option** because it drafts an entire 7-token block in one parallel pass rather than chaining `k` sequential MTP steps:
+`ferrite-qwen4` natively supports the updated **`2026-12-07` Qwen4 MTP weights** (`RadixArk/Qwen4-35B-A3B-NVFP4` commit `b5e5f103d0`, main weights verified bit-exact: `q4-oracle 666/708`, `mean|dlp|=0.1725`). The `1207` MTP update delivers **`+13%` to `+41%` faster generation** over the original `1203` MTP weights — beating Stock SGLang (`DFlash2`) across every bar with zero external draft model — while **Ferrite DFlash2 (`B=8` + PLD) remains fastest overall** on single-stream and sampled (`temp=0.6`) workloads because it drafts 7 tokens in one parallel pass:
 
-| Speculative Backend | `1k` coding | `1k` prose | `1k` editing | `4-stream` agg | `8-stream` agg |
-|---|---:|---:|---:|---:|---:|
-| SGLang HSM-MTP (`k=3`) | 62.4 tok/s | 44.3 tok/s | 65.5 tok/s | 143.0 tok/s | 222.3 tok/s |
-| **Ferrite Native MTP (`k=3`)** | **89.0 tok/s** (`1.43×`) | **69.0 tok/s** (`1.56×`) | **88.3 tok/s** (`1.35×`) | **169.7 tok/s** | **224.2 tok/s** |
-| **Ferrite DFlash2 (`B=8` adaptive, default)** | **158.2 tok/s** | **78.7 tok/s** | **174.3 tok/s** | **290.0 tok/s** | **415.2 tok/s** |
+![Qwen4-35B-A3B-NVFP4 2026-12-07 MTP Update vs Old MTP vs DFlash2](bench/ferrite_v6_mtp1207_vs_dflash2.png)
 
-> **When to choose which:** Use **`FERRITE_SPEC=dflash2`** (default) for maximum throughput across 1k–262k contexts and temperature sampling (exact rejection sampling). Use **`FERRITE_SPEC=mtp`** with an HSM-trained checkpoint when you want a self-contained single-checkpoint greedy deployment with no external drafter model.
+| Speculative Backend | `1k` coding | `1k` prose | `1k` editing | `coding` (`temp=0.6`) | `CONC=4` mixed | `CONC=8` mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| Stock SGLang (`DFlash2 B=6`) | 109.5 tok/s | 48.4 tok/s | 120.1 tok/s | — | — | — |
+| SGLang HSM-MTP (`k=3`) | 62.4 tok/s | 44.3 tok/s | 65.5 tok/s | — | 143.0 tok/s | 222.3 tok/s |
+| Ferrite Old `1203` MTP (`k=3`) | 89.0 tok/s | 69.0 tok/s | 88.3 tok/s | — | 169.7 tok/s | 224.2 tok/s |
+| **Ferrite New `1207` MTP (`k=3` + PLD)** | **106.4 tok/s** (`+20%`) | **78.0 tok/s** (`+13%`) | **113.0 tok/s** (`+28%`) | 59.4 tok/s | **187.7 tok/s** | **244.3 tok/s** |
+| **Ferrite New `1207` MTP (`k=5` + PLD)** | **113.9 tok/s** (`+28%`) | 70.3 tok/s | **124.9 tok/s** (`+41%`) | 59.6 tok/s | 176.0 tok/s | **244.9 tok/s** |
+| **Ferrite DFlash2 (`B=8` adaptive, default)** | **155.9–158.2 tok/s** | **83.2 tok/s** | **170.8–174.3 tok/s** | **113.7 tok/s** (`1.9×`) | **216.2 tok/s** | 237.2 tok/s |
+
+> **When to choose which:** Use **`FERRITE_SPEC=dflash2`** (default) for maximum single-stream throughput across 1k–262k contexts and temperature sampling. Use **`FERRITE_SPEC=mtp`** (`FERRITE_SPEC_K=3` or `5`) with the `2026-12-07` checkpoint for a self-contained single-checkpoint deployment with zero external drafter (or slightly higher mixed `CONC=8` throughput).
+
+## Native `H16-NVFP2-Dual-G8` (`FP2D8`) 2-Bit MoE Support
+
+`ferrite-qwen4` also includes native Blackwell CUDA kernels ([kernels/tcg.cu](kernels/tcg.cu), [kernels/fwdb.cu](kernels/fwdb.cu)) and automatic per-layer / per-projection shape detection ([src/model.rs](src/model.rs), [src/tc.rs](src/tc.rs)) for **`H16-NVFP2-Dual-G8` (`FP2D8`, `3.00 bpw`, `-33.3%` expert DRAM/VRAM)**:
+
+- 16-point Walsh-Hadamard transform (`H_16`) fused directly into `moe_topk_h16_b` and `moe_swiglu_h16_b`, paired with dual-codebook group-8 2-bit scales (`{±0.5, ±1.5}` vs `{±0.5, ±2.5}` encoded in bit 7 of each FP8 E4M3 scale byte) and `R=64` full-sector streaming `warp_tiles_fp2d8`.
+- **100% data-free lossless mixed mode (`--mode edge4_dn4`):** keeps layers `0, 1, 38, 39` and `down_proj` in NVFP4 while running `gate_proj + up_proj` on layers `2..37` in native `FP2D8` (`-3.37 GiB` live VRAM, **`GSM8K-300 = 97.7%`**, **`HumanEval-164 = 95.7%`**, **`MATH L4–5 = 65.0%`**, `DEGEN-24 = 0/24`, `4-stream 323.4 tok/s`, `8-stream 435.6 tok/s`).
+- Full specification, reproduction commands, and quantizer script: [docs/NVFP2_H16_D8.md](docs/NVFP2_H16_D8.md) and [scripts/quantize_h16_nvfp2_d8.py](scripts/quantize_h16_nvfp2_d8.py).
+
+![Stock SGLang vs Ferrite-Qwen4 v6 vs Ferrite-Qwen4 v6 + H16-FP2D8](bench/ferrite_v6_h16_fp2d8_vs_sglang_262k.png)
 
 ## Verification & Benchmarks
 

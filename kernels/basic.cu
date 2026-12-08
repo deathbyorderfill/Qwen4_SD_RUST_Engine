@@ -59,3 +59,14 @@ extern "C" __global__ void mma_peak(int it, int kind, float* out) {
     for (int c = 0; c < 8; c++) s += acc[c][0] + acc[c][1] + acc[c][2] + acc[c][3];
     if (s == 1.2345f) out[0] = s;
 }
+
+// Expand lm20 2-bit codes (4/byte LSB-first over {0.5, 2.0, -0.5, -2.0}) to bit-exact NVFP4 E2M1 nibbles (2/byte)
+extern "C" __global__ void lm20_to_nvfp4(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, size_t nbytes) { PDL_ENTRY
+    static constexpr uint8_t LUT[4] = {1, 4, 9, 12};
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < nbytes; i += (size_t)gridDim.x * blockDim.x) {
+        uint8_t b = src[i];
+        uint8_t c0 = LUT[b & 3u], c1 = LUT[(b >> 2) & 3u], c2 = LUT[(b >> 4) & 3u], c3 = LUT[(b >> 6) & 3u];
+        dst[2 * i]     = (uint8_t)(c0 | (c1 << 4));
+        dst[2 * i + 1] = (uint8_t)(c2 | (c3 << 4));
+    }
+}

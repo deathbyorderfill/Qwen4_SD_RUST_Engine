@@ -1,0 +1,85 @@
+{
+  "config": {
+    "base": "http://127.0.0.1:30000",
+    "model": "qwen4",
+    "contexts": [
+      1024
+    ],
+    "tasks": [
+      "coding",
+      "prose",
+      "editing"
+    ],
+    "max_tokens": 512,
+    "thinking": false,
+    "concurrency": [
+      4,
+      8
+    ],
+    "out": "bench/ferrite_v6_dflash2_b8_pld_1k.json"
+  },
+  "chars_per_token": 4.087241625089095,
+  "runs": [
+    {
+      "prompt_tokens": 188,
+      "completion_tokens": 512,
+      "ttft_s": 0.111,
+      "decode_s": 3.277,
+      "total_s": 3.389,
+      "prefill_tps": 1691.9,
+      "decode_tps": 155.9,
+      "e2e_tps": 151.1,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"lru_ttl_cache.py \u2013 Thread-safe, sharded LRU + TTL cache with single-flight deduplication.\"\"\"  from __future__ import annotations  import threading ",
+      "target_ctx": 1024,
+      "task": "coding",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 147,
+      "completion_tokens": 512,
+      "ttft_s": 0.102,
+      "decode_s": 6.141,
+      "total_s": 6.242,
+      "prefill_tps": 1446.4,
+      "decode_tps": 83.2,
+      "e2e_tps": 82.0,
+      "finish_reason": "length",
+      "preview": "# Hybrid Attention Architectures for Long-Context Software Engineering Agents: A Technical Comparison  ## The Memory Wall Meets the Codebase  Modern software en",
+      "target_ctx": 1024,
+      "task": "prose",
+      "status": "ok"
+    },
+    {
+      "prompt_tokens": 736,
+      "completion_tokens": 512,
+      "ttft_s": 0.222,
+      "decode_s": 2.992,
+      "total_s": 3.214,
+      "prefill_tps": 3321.9,
+      "decode_tps": 170.8,
+      "e2e_tps": 159.3,
+      "finish_reason": "length",
+      "preview": "```python \"\"\"In-memory task queue with retry scheduling and dead-letter tracking.\"\"\"  import heapq import itertools import random import threading import time f",
+      "target_ctx": 1024,
+      "task": "editing",
+      "status": "ok"
+    }
+  ],
+  "concurrency": [
+    {
+      "concurrency": 4,
+      "wall_s": 9.47,
+      "total_out_tokens": 2048,
+      "agg_out_tps": 216.2,
+      "per_stream_decode_tps": 74.6
+    },
+    {
+      "concurrency": 8,
+      "wall_s": 17.27,
+      "total_out_tokens": 4096,
+      "agg_out_tps": 237.2,
+      "per_stream_decode_tps": 52.4
+    }
+  ]
+}
