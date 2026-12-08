@@ -10,6 +10,7 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub const BF16: usize = 0;
 pub const FP4: usize = 1;
+pub const FP2D8: usize = 2;
 pub const MX8: usize = 3;
 /// Set bit 30 on `ldy` to request direct BF16 output (encoded as negative `ldy` in CUDA kernels).
 pub const BF16_OUT: usize = 1 << 30;
@@ -115,6 +116,10 @@ fn pmoe4_smem(st: usize) -> usize {
     // BR=128, R=32, KI=128, TOK=32, TS=40, XS=160 -> 8192 + 1024 + 10240 = 19456 B/stage
     st * (128 * 64 + 128 * 8 + 32 * 4 * (32 + 8) * 2)
 }
+fn pmoe2_smem(st: usize) -> usize {
+    // BR=128, R=32, KI=128, TOK=32, TS=40, XS=160 -> 4096 + 2048 + 10240 = 16384 B/stage (-33% weight smem!)
+    st * (128 * 32 + 128 * 16 + 32 * 4 * (32 + 8) * 2)
+}
 fn pmoe4_nv_smem(st: usize) -> usize {
     // BR=128, WRB=64, SRB=8, TOK=32, XQS=72 -> 8192 + 1024 + 2304 + 256 = 11776 B/stage
     st * (128 * 64 + 128 * 8 + 32 * 72 + 32 * 8)
@@ -196,10 +201,16 @@ impl Tc {
                 let bynv = pmoe4_nv_smem(st);
                 if bynv > 48 * 1024 { fnv.set_max_dyn_smem(bynv as i32)?; }
                 f.insert(nn, fnv);
+                let n2 = format!("tc_pmoe2_g{gu}_s{st}");
+                let f2 = m.func(&n2)?;
+                let by2 = pmoe2_smem(st);
+                if by2 >= 40 * 1024 { f2.set_max_dyn_smem(by2 as i32)?; }
+                f.insert(n2, f2);
             }
             for ct in [1, 2, 4] {
                 for wt in [1, 2] {
                     let n = format!("tc_moe4_g{gu}_c{ct}_w{wt}"); f.insert(n.clone(), m.func(&n)?);
+                    let n2 = format!("tc_moe2_g{gu}_c{ct}_w{wt}"); f.insert(n2.clone(), m.func(&n2)?);
                 }
                 let n0 = format!("tc_moe0_g{gu}_c{ct}"); f.insert(n0.clone(), m.func(&n0)?);
             }
@@ -445,11 +456,18 @@ impl Tc {
     pub fn moe(&self, gu: bool, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
         self.moe_f(FP4, gu, ep, ent, nexp, prs, x, y, m, s)
     }
-    /// fmt 1 = NVFP4 experts (main layers & requantized MTP), fmt 0 = BF16 experts (native MTP)
+    /// fmt 1 = NVFP4 experts, fmt 2 = native NVFP2-Dual-G8 experts (-33% DRAM), fmt 0 = BF16 experts (native MTP)
     pub fn moe_f(&self, fmt: usize, gu: bool, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
         let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
         let y = if bfo != 0 && !gu { self.dn_bf } else { y };
         let ny = if self.balanced(m) { (256 + m * 8 / 32) as u32 } else { (m * 8).min(256) as u32 };
+        if fmt == FP2D8 && m >= self.tiled_min {
+            let nb = (if gu { 1024 } else { 2048 } / 128) as u32;
+            let st = self.pipe.max(2).min(3);
+            let f = &self.f[&format!("tc_pmoe2_g{}_s{st}", gu as i32)];
+            unsafe { f.launch((nb, ny, 1), (256, 1, 1), pmoe2_smem(st) as u32, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
+            return Ok(());
+        }
         if fmt == FP4 && m >= self.tiled_min {
             let nb = (if gu { 1024 } else { 2048 } / 128) as u32;
             if self.pipe >= 2 {
@@ -475,7 +493,12 @@ impl Tc {
             return Ok(());
         }
         let wt = if gu { self.wt_gu.min(2).max(1) } else { self.wt_dn.min(2).max(1) };
-        let f = &self.f[&format!("tc_moe4_g{}_c{ct}_w{wt}", gu as i32)];
+        let kname = if fmt == FP2D8 {
+            format!("tc_moe2_g{}_c{ct}_w{wt}", gu as i32)
+        } else {
+            format!("tc_moe4_g{}_c{ct}_w{wt}", gu as i32)
+        };
+        let f = &self.f[&kname];
         let nb = (if gu { 1024 } else { 2048 } / (64 * wt)) as u32;
         unsafe { f.launch((nb, ny, 1), (128, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
         Ok(())
