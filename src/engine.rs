@@ -42,10 +42,335 @@ struct Seq {
     sam_gen: std::collections::HashMap<u64, [u32; 2]>,
     /// Last Dual-SAM accepted run length (accelerates post-edit re-lock to K=120!)
     pld_last_acc: usize,
-    /// True if all tokens seen so far lie in DFlash2's compact 65,536 active sub-vocabulary
-    in_sub_vocab: bool,
+    /// Exponential moving average of tokens outside DFlash2's compact active sub-vocabulary (<0.15 uses sub-vocab; 100% 0-TV lossless)
+    sub_miss_ema: f32,
     /// Pending DDTree draft tree for single-stream TreeWY verification
     draft_tree: Option<DraftTree>,
+    /// FERRITE_LOOP_PROF: per-request round statistics by draft source, and the time spent producing the pending draft.
+    prof: Box<ReqProf>,
+    pend_ms: f64,
+    rid: u64,
+    /// FERRITE_REPLAY (measurement only): reference output of this prompt; the greedy target token is taken from it, so
+    /// every draft strategy is timed on the same token stream.
+    forced: Option<Vec<u32>>,
+    ctl: Box<Ctl>,
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// Payoff controller (FERRITE_CTL, single greedy stream). Every round it picks the draft source and the draft length that
+// maximise expected tokens per millisecond: expected tokens come from the request's own acceptance-by-position record
+// (a survival curve per source, with forgetting), pass time from a table of measured verify-pass times by row count.
+// It only shapes drafts; acceptance is still decided by the target's verify rows, so the output is unchanged by it.
+// ---------------------------------------------------------------------------------------------------------------------
+const CT_MAXR: usize = 66;
+/// Measured verify-pass time by row count ([0] short context, [1] rows past the QSA threshold), shared by all requests.
+struct Costs { ms: [[f32; CT_MAXR]; 2], n: [[u32; CT_MAXR]; 2], ratio: [f32; 2], tree_ms: [f32; 2], tree_n: [u32; 2] }
+impl Costs {
+    fn new() -> Costs { Costs { ms: [[0.0; CT_MAXR]; 2], n: [[0; CT_MAXR]; 2], ratio: [1.0; 2], tree_ms: [27.0, 29.0], tree_n: [0; 2] } }
+    /// Prior (ms): single-stream verify pass on GB10 by row count, measured with `test-rowdep` (note the step at 7 rows, where
+    /// the kernel families hand over, at 17 and 32 rows); each row count is replaced by this server's own timings as passes run.
+    fn prior(long: bool, m: usize) -> f32 {
+        const T: [f32; 9] = [12.35, 12.35, 14.25, 15.80, 17.25, 18.80, 20.15, 21.10, 22.05];
+        let x = m as f32;
+        let b = if m <= 8 { T[m] } else if m <= 16 { 27.0 + 1.05 * (x - 9.0) } else if m < 32 { 35.0 + 1.20 * (x - 17.0) } else { 52.0 + 0.85 * (x - 32.0) };
+        if long { b + 1.5 } else { b }
+    }
+    fn get(&self, long: bool, m: usize) -> f32 {
+        let (l, m) = (long as usize, m.clamp(1, CT_MAXR - 1));
+        if self.n[l][m] >= 2 { self.ms[l][m] } else { Costs::prior(long, m) * self.ratio[l] }
+    }
+    fn put(&mut self, long: bool, m: usize, ms: f32) {
+        let (l, m) = (long as usize, m.clamp(1, CT_MAXR - 1));
+        self.n[l][m] += 1;
+        // The first pass of a shape pays its CUDA-graph capture: not a sample of the steady cost.
+        if self.n[l][m] == 1 { return; }
+        if self.n[l][m] == 2 { self.ms[l][m] = ms.min(Costs::prior(long, m) * self.ratio[l] * 1.25); } else {
+            // Track the steady cost: follow faster passes quickly, slower ones slowly. A row count has several graph variants,
+            // each captured once (slow), and an occasional fallback head; neither may scare the planner off a shape.
+            let d = ms - self.ms[l][m];
+            self.ms[l][m] += if d < 0.0 { 0.4 * d } else { 0.04 * d.min(0.5 * self.ms[l][m]) };
+        }
+        self.ratio[l] += 0.05 * ((self.ms[l][m] / Costs::prior(long, m)).clamp(0.5, 2.0) - self.ratio[l]);
+    }
+}
+const CTL_CH: usize = 8;
+const CTL_PL: usize = 16;
+#[derive(Clone)]
+struct Ctl {
+    /// Drafter chain: draft positions reached / accepted, by the drafter's own confidence in the token (10 buckets, decayed).
+    ch_risk: [f32; 10], ch_acc: [f32; 10],
+    /// Fresh lookups, by match strength (suffix shorter than 8 tokens / at least 8): same record for positions 0..15.
+    pl_risk: [[f32; CTL_PL]; 2], pl_acc: [[f32; CTL_PL]; 2],
+    /// Running tokens and milliseconds per round of the two drafter shapes (0 chain, 1 tree).
+    tok_e: [f32; 2], ms_e: [f32; 2], nr: [u32; 2],
+    draft_ms: f32,
+    /// Draft length of the last lookup when it was accepted in full (the copy run is alive), else 0.
+    streak_k: usize,
+    pld_skip: u32,
+    /// What the pending draft is: 0 chain, 1 tree, 2 lookup, 255 none; its length; fresh-lookup bucket (or 9 = streak).
+    cur_src: u8, cur_k: usize, cur_bucket: usize,
+    probe_left: u32, since_probe: u32, prefer_tree: bool,
+    made: bool,
+    /// Copy runs: draft positions reached / accepted in lookup rounds that continued a fully accepted lookup.
+    st_risk: f32, st_acc: f32,
+    /// Unverified tail of the last drafter block (tokens and the drafter's probabilities). `left[0]` is the token the block
+    /// predicted right after the verified part: if the target emits exactly that token, the rest is still a draft for the
+    /// new position and can be verified without another drafter call.
+    left: Vec<u32>, left_q: Vec<[f32; DF_TOPK]>, left_ok: bool,
+    n_left: u32,
+}
+impl Ctl {
+    fn new() -> Ctl {
+        Ctl { ch_risk: [0.0; 10], ch_acc: [0.0; 10], pl_risk: [[0.0; CTL_PL]; 2], pl_acc: [[0.0; CTL_PL]; 2],
+              tok_e: [0.0; 2], ms_e: [0.0; 2], nr: [0; 2], draft_ms: 2.6, streak_k: 0, pld_skip: 0, cur_src: 255, cur_k: 0, cur_bucket: 0,
+              probe_left: 0, since_probe: 0, prefer_tree: false, made: false,
+              st_risk: 0.0, st_acc: 0.0, left: vec![], left_q: vec![], left_ok: false, n_left: 0 }
+    }
+    /// Probability that the target accepts a drafted token the drafter gave probability `conf`: this request's record,
+    /// shrunk towards the calibration measured over the six benchmark workloads.
+    #[inline] fn ch_h(&self, conf: f32) -> f32 {
+        const G: [f32; 10] = [0.10, 0.14, 0.22, 0.28, 0.34, 0.44, 0.58, 0.63, 0.77, 0.96];
+        let b = ((conf * 10.0) as usize).min(9);
+        (self.ch_acc[b] + 6.0 * G[b]) / (self.ch_risk[b] + 6.0)
+    }
+    /// Fresh lookup, chance that draft position k is accepted once reached: the first token has its own record, the later
+    /// ones share one (a copy that survives its first token tends to run on), so short probes still inform long drafts.
+    #[inline] fn pl_h(&self, b: usize, k: usize) -> f32 {
+        if k == 0 {
+            let p0 = if b == 1 { 0.75 } else { 0.6 };
+            return (self.pl_acc[b][0] + 2.0 * p0) / (self.pl_risk[b][0] + 2.0);
+        }
+        let (a, r) = (self.pl_acc[b][1..].iter().sum::<f32>(), self.pl_risk[b][1..].iter().sum::<f32>());
+        (a + 4.0 * 0.85) / (r + 4.0)
+    }
+    /// Best length for this chain draft and its expected tokens per ms: argmax over K of
+    /// (1 + sum_{j<=K} prod_{i<j} P(accept | conf_i)) / (pass(K+1) + draft).
+    fn best_chain(&self, costs: &Costs, long: bool, conf: &[f32], draft_ms: f32) -> (usize, f32) {
+        let (mut best, mut e, mut surv) = ((0usize, 0.0f32), 1.0f32, 1.0f32);
+        for k in 1..=conf.len() {
+            surv *= self.ch_h(conf[k - 1]); e += surv;
+            let r = e / (costs.get(long, k + 1) + draft_ms + 0.3);
+            if r > best.1 { best = (k, r); }
+        }
+        best
+    }
+    #[inline] fn hs(&self) -> f32 { (self.st_acc + 0.93 * 20.0) / (self.st_risk + 20.0) }
+    /// Same for a fresh lookup of match-strength bucket `b`, over a few row counts. A lookup accepted in full is followed by
+    /// longer ones (the copy run), so the payoff counts up to two such follow-on rounds, weighted by the chance to get there.
+    fn best_lookup(&self, costs: &Costs, long: bool, b: usize, avail: usize, cap: usize) -> (usize, f32) {
+        let (mut best, mut e, mut surv, mut k) = ((0usize, 0.0f32), 1.0f32, 1.0f32, 0usize);
+        let hs = self.hs().min(0.995);
+        for &kc in &[3usize, 5, 7, 11, 15] {
+            let kc = kc.min(avail);
+            if kc <= k { break; }
+            while k < kc { surv *= self.pl_h(b, k); e += surv; k += 1; }
+            let (mut tok, mut ms, mut p, mut kk) = (e, costs.get(long, k + 1) + 0.3, surv, k);
+            if k == kc && avail > k {
+                for _ in 0..2 {
+                    let k2 = (2 * kk + 1).min(cap);
+                    if k2 <= kk { break; }
+                    let all = hs.powi(k2 as i32);
+                    tok += p * (1.0 + hs * (1.0 - all) / (1.0 - hs)); ms += p * (costs.get(long, k2 + 1) + 0.3);
+                    p *= all; kk = k2;
+                }
+            }
+            let r = tok / ms;
+            if r > best.1 { best = (k, r); }
+        }
+        best
+    }
+    /// Record a verify round of the pending draft: `n` accepted of `k`, `rows` rows, forward `ms`, `emitted` tokens.
+    fn update(&mut self, costs: &mut Costs, long: bool, rows: usize, ms: f32, n: usize, emitted: usize, dms: f32, conf: &[f32], bonus: Option<u32>) {
+        if !self.made { self.left_ok = false; return; }
+        self.made = false;
+        let k = self.cur_k;
+        // The unverified tail survives only if the whole verified part was accepted and the target's next token is the block's.
+        self.left_ok = self.cur_src == 0 && n >= k && self.left.len() >= 2 && bonus == Some(self.left[0]);
+        match self.cur_src {
+            0 => {
+                costs.put(long, rows, ms);
+                for x in self.ch_risk.iter_mut().chain(self.ch_acc.iter_mut()) { *x *= 0.985; }
+                for j in 0..k.min(n + 1).min(conf.len()) {
+                    let b = ((conf[j] * 10.0) as usize).min(9);
+                    self.ch_risk[b] += 1.0; if j < n { self.ch_acc[b] += 1.0; }
+                }
+            }
+            1 => { let l = long as usize; costs.tree_n[l] += 1; if costs.tree_n[l] > 1 { costs.tree_ms[l] += 0.15 * (ms.min(costs.tree_ms[l] * 1.5) - costs.tree_ms[l]); } }
+            2 => {
+                costs.put(long, rows, ms);
+                if self.cur_bucket < 2 {
+                    let b = self.cur_bucket;
+                    for x in self.pl_risk[b].iter_mut().chain(self.pl_acc[b].iter_mut()) { *x *= 0.95; }
+                    for j in 0..k.min(n + 1).min(CTL_PL) { self.pl_risk[b][j] += 1.0; if j < n { self.pl_acc[b][j] += 1.0; } }
+                } else {
+                    self.st_risk = 0.98 * self.st_risk + k.min(n + 1) as f32; self.st_acc = 0.98 * self.st_acc + n as f32;
+                }
+                self.streak_k = if n >= k && k > 0 { k } else { 0 };
+            }
+            _ => {}
+        }
+        if self.cur_src < 2 {
+            let s = self.cur_src as usize;
+            let a = if self.nr[s] < 4 { 0.35 } else { 0.12 };
+            if self.nr[s] == 0 { self.tok_e[s] = emitted as f32; self.ms_e[s] = ms + dms; }
+            else { self.tok_e[s] += a * (emitted as f32 - self.tok_e[s]); self.ms_e[s] += a * (ms + dms - self.ms_e[s]); }
+            self.nr[s] += 1;
+            self.draft_ms += 0.1 * (dms.min(8.0) - self.draft_ms);
+        }
+        self.cur_src = 255;
+    }
+    fn rate(&self, s: usize) -> f32 { if self.nr[s] == 0 { 0.0 } else { self.tok_e[s] / self.ms_e[s].max(1.0) } }
+}
+struct CtlCfg { use_pld: bool, pld_sampled: bool, use_tree: bool, pld_cap: usize, pld_n: usize, maxpos: usize, sub_hi: u32, tree_b: usize, tree_b_s: usize, tree_b_h: usize, sampled_b: usize, tree_tau: f32, tree_tau_s: f32, probe_every: u32, probe_len: u32, gate: f32, reuse: bool, reuse_gate: f32, debug: bool, tree_ab: bool }
+/// Draft the next round of a single stream (greedy or sampled) under the payoff controller.
+fn ctl_draft(q: &mut Seq, m: &mut Model, costs: &Costs, c: &CtlCfg, si: usize) -> Result<(), Box<dyn std::error::Error>> {
+    q.drafts.clear(); q.df_cands.clear(); q.df_q.clear(); q.is_pld = false; q.draft_tree = None;
+    q.ctl.made = false; q.ctl.cur_src = 255;
+    if q.guard_act.is_some() { return Ok(()); }
+    let is_g = q.job.r.temperature <= 1e-5;
+    let bsz = m.dflash_block_size();
+    if q.pos + bsz >= c.maxpos { return Ok(()); }
+    let long = q.pos + 1 > 2051;
+    let room = q.job.r.max_tokens.saturating_sub(q.ngen + 1).min(c.maxpos.saturating_sub(q.pos + 2));
+    // Greedy tree only below QSA threshold; sampled tree always uses 0-TV optimal deterministic tree coupling!
+    let tree_ok = if !is_g { true } else { (c.use_tree || (c.tree_ab && q.job.r.seed.map(|x| x % 4 == 3).unwrap_or(false))) && q.pos + TREE_MAX + 4 < 2048 };
+    // What a drafted round is worth here (tokens per ms): the running record of this request, a neutral prior before it exists.
+    let alt = if !is_g {
+        if q.ctl.nr[1] >= 4 { q.ctl.rate(1) } else { 0.18 }
+    } else if tree_ok && q.ctl.prefer_tree && q.ctl.nr[1] >= 4 { q.ctl.rate(1) } else if q.ctl.nr[0] >= 4 { q.ctl.rate(0) } else { 0.14 };
+    if c.use_pld && (is_g || c.pld_sampled) && c.pld_cap >= 4 && room >= 4 {
+        let streak = q.ctl.streak_k;
+        let want = if streak > 0 { (2 * streak + 1).min(c.pld_cap) } else { 15.min(c.pld_cap) };
+        let want = if want > 15 && want + 1 >= c.pld_cap { c.pld_cap } else { want };
+        let (mut pl, ml) = dual_sam_lookup_ml(&q.sam_prompt, &q.sam_gen, &q.toks, q.job.r.prompt.len(), want.min(room), c.pld_n, 4, streak > 0 || q.pld_last_acc >= 12);
+        if !pl.is_empty() {
+            let (k, bucket, go) = if streak > 0 { (pl.len(), 9usize, true) } else {
+                let b = (ml >= 8) as usize;
+                let (k, r) = q.ctl.best_lookup(costs, long, b, pl.len(), c.pld_cap);
+                let skip_lim = if is_g { 8 } else { 24 };
+                (k, b, r >= c.gate * alt || q.ctl.pld_skip >= skip_lim)
+            };
+            if go && k > 0 {
+                pl.truncate(k);
+                q.ctl.pld_skip = 0;
+                q.ctl.cur_src = 2; q.ctl.cur_k = k; q.ctl.cur_bucket = bucket; q.ctl.made = true;
+                if c.debug { eprintln!("ctl: lookup k={k} ml={ml} streak={streak} bucket={bucket}"); }
+                if !is_g {
+                    for &t in &pl {
+                        let mut ca = [0u32; DF_TOPK]; let mut qq = [0f32; DF_TOPK];
+                        ca[0] = t; qq[0] = 1.0;
+                        q.df_cands.push(ca); q.df_q.push(qq);
+                    }
+                }
+                q.drafts = pl; q.is_pld = true;
+                q.ctl.left.clear(); q.ctl.left_q.clear(); q.ctl.left_ok = false;
+                return Ok(());
+            }
+            q.ctl.pld_skip += 1;
+        }
+    }
+    q.ctl.streak_k = 0;
+    // Free round (greedy only): reuse aligned tail of previous block when worth it.
+    if is_g && c.reuse && q.ctl.left_ok && q.ctl.left.len() >= 2 {
+        let conf: Vec<f32> = q.ctl.left_q[1..].iter().map(|a| a[0]).collect();
+        let (k, r) = q.ctl.best_chain(costs, long, &conf, 0.0);
+        if k > 0 && r >= c.reuse_gate * alt && k <= room.max(1) {
+            let toks: Vec<u32> = q.ctl.left[1..1 + k].to_vec();
+            let qs: Vec<[f32; DF_TOPK]> = q.ctl.left_q[1..1 + k].to_vec();
+            q.ctl.left.drain(..1 + k); q.ctl.left_q.drain(..1 + k);
+            q.ctl.left_ok = false; q.ctl.n_left += 1;
+            q.ctl.cur_src = 0; q.ctl.cur_k = k; q.ctl.made = true;
+            if c.debug { eprintln!("ctl: reuse k={k} rate {r:.3} alt {alt:.3}"); }
+            q.drafts = toks; q.df_q = qs;
+            return Ok(());
+        }
+    }
+    q.ctl.left.clear(); q.ctl.left_q.clear(); q.ctl.left_ok = false;
+    let use_sub = c.sub_hi > 0 && q.sub_miss_ema < 0.15;
+    if !is_g {
+        // Sampled single-stream: adaptive DFlash2 block depth (up to sampled_b=12) + 0-TV optimal deterministic tree coupling!
+        let bsz_s = if q.acc_ema < 2.0 { bsz.min(8) } else { bsz.max(c.sampled_b).min(TREE_MAX) };
+        let bsz_s = bsz_s.min(c.maxpos.saturating_sub(q.pos + 1)).max(2);
+        let tb_base = if q.job.r.temperature > 0.75 { c.tree_b_h } else { c.tree_b_s };
+        let tb = if q.acc_ema < 1.8 { tb_base.min(6) } else if q.acc_ema < 2.6 { tb_base.min(10) } else { tb_base };
+        let tb = tb.min(c.maxpos.saturating_sub(q.pos + 1)).max(2);
+        let req = [(si, q.pos, q.last, q.job.r.temperature, false, q.job.r.top_p)];
+        if let Some(mut tr) = m.dflash_draft_tree(&req, bsz_s, tb, use_sub)?.into_iter().next() {
+            prune_tree(&mut tr, c.tree_tau_s, 6);
+            q.ctl.cur_src = 1; q.ctl.cur_k = tr.n - 1; q.ctl.made = true;
+            q.draft_tree = Some(tr);
+        }
+        return Ok(());
+    }
+    // Greedy drafter shape: chain or tree by running tokens per ms, the other one re-probed every `probe_every` rounds.
+    let use_tree = tree_ok && {
+        let ctl = &mut q.ctl;
+        if ctl.nr[0] < 6 { false } else if ctl.nr[1] < 6 { true } else {
+            if ctl.probe_left > 0 { ctl.probe_left -= 1; !ctl.prefer_tree } else {
+                ctl.prefer_tree = ctl.rate(1) > ctl.rate(0);
+                ctl.since_probe += 1;
+                if ctl.since_probe >= c.probe_every { ctl.since_probe = 0; ctl.probe_left = c.probe_len; }
+                ctl.prefer_tree
+            }
+        }
+    };
+    let req = [(si, q.pos, q.last, q.job.r.temperature, true, q.job.r.top_p)];
+    if use_tree {
+        let tb = if q.acc_ema < 1.8 { c.tree_b.min(6) } else if q.acc_ema < 2.6 { c.tree_b.min(8) } else { c.tree_b };
+        if let Some(mut tr) = m.dflash_draft_tree(&req, bsz.min(8), tb, use_sub)?.into_iter().next() {
+            prune_tree(&mut tr, c.tree_tau, 4);
+            q.ctl.cur_src = 1; q.ctl.cur_k = tr.n - 1; q.ctl.made = true;
+            q.draft_tree = Some(tr);
+        }
+    } else {
+        let bsz_g = bsz.min(c.maxpos.saturating_sub(q.pos + 1)).max(2);
+        let unifs: Vec<f32> = (0..bsz_g - 1).map(|_| rand_f64(&mut q.rng) as f32).collect();
+        if let Some((mut dt, _dc, mut dq)) = m.dflash_draft(&req, &unifs, bsz_g, use_sub)?.into_iter().next() {
+            let conf: Vec<f32> = dq.iter().take(dt.len()).map(|a| a[0]).collect();
+            let (ck, _) = q.ctl.best_chain(costs, long, &conf, q.ctl.draft_ms);
+            let k = ck.min(dt.len()).min(room.max(1));
+            if c.reuse && k < dt.len() { q.ctl.left = dt[k..].to_vec(); q.ctl.left_q = dq[k..dt.len()].to_vec(); }
+            dt.truncate(k); dq.truncate(k);
+            q.ctl.cur_src = 0; q.ctl.cur_k = k; q.ctl.made = k > 0;
+            q.drafts = dt; q.df_q = dq;
+        }
+    }
+    Ok(())
+}
+const SRC_NAMES: [&str; 4] = ["chain", "tree", "lookup", "plain"];
+const ROW_EDGES: [usize; 8] = [4, 8, 12, 16, 24, 32, 48, usize::MAX];
+#[derive(Default, Clone)]
+struct SrcProf { rounds: u64, rows: u64, drafted: u64, ms: f64, draft_ms: f64, toks: u64, acc: [u32; 12], rowms: [(u32, f64); 8] }
+#[derive(Default, Clone)]
+struct ReqProf { s: [SrcProf; 4] }
+fn acc_bucket(n: usize) -> usize { if n < 8 { n } else if n < 16 { 8 } else if n < 32 { 9 } else if n < 64 { 10 } else { 11 } }
+/// One verify round of one request: `src` 0 chain / 1 tree / 2 lookup / 3 no draft, `rows` in the pass, `ms` forward time,
+/// `nacc` accepted draft tokens of `ndraft`, `nemit` tokens emitted.
+fn prof_round(q: &mut Seq, src: usize, rows: usize, ms: f64, nacc: usize, ndraft: usize, nemit: usize) {
+    let p = &mut q.prof.s[src];
+    p.rounds += 1; p.rows += rows as u64; p.drafted += ndraft as u64; p.ms += ms; p.draft_ms += q.pend_ms; p.toks += nemit as u64;
+    p.acc[acc_bucket(nacc)] += 1;
+    let b = ROW_EDGES.iter().position(|&e| rows <= e).unwrap();
+    p.rowms[b].0 += 1; p.rowms[b].1 += ms;
+    q.pend_ms = 0.0;
+}
+fn prof_print(q: &Seq) {
+    let (mut tt, mut tm) = (0u64, 0.0f64);
+    for (i, p) in q.prof.s.iter().enumerate() {
+        if p.rounds == 0 { continue; }
+        let n = p.rounds as f64;
+        tt += p.toks; tm += p.ms + p.draft_ms;
+        let rm: Vec<String> = p.rowms.iter().enumerate().filter(|x| x.1.0 > 0).map(|(b, x)| format!("<={}:{}x{:.1}", if ROW_EDGES[b] == usize::MAX { 999 } else { ROW_EDGES[b] }, x.0, x.1 * 1e3 / x.0 as f64)).collect();
+        eprintln!("ferrite: req {} prompt {} {:6}: {} rounds, {:.1} rows/pass, fwd {:.2} ms + draft {:.2} ms, {:.2} tok/round ({} of {} drafts), {:.0} tok/s | acc 0..7,8+,16+,32+,64+ {:?} | rows:n x ms {}",
+            q.rid, q.job.r.prompt.len(), SRC_NAMES[i], p.rounds, p.rows as f64 / n, p.ms * 1e3 / n, p.draft_ms * 1e3 / n, p.toks as f64 / n,
+            p.toks.saturating_sub(p.rounds), p.drafted, p.toks as f64 / (p.ms + p.draft_ms).max(1e-9), p.acc, rm.join(" "));
+    }
+    eprintln!("ferrite: req {} total {} tok in {:.0} ms of fwd+draft = {:.1} tok/s (draft-free reuse rounds {})", q.rid, tt, tm * 1e3, tt as f64 / tm.max(1e-9), q.ctl.n_left);
+}
+fn dump_round(w: &mut Option<std::io::BufWriter<std::fs::File>>, rid: u64, src: usize, g0: usize, rows: usize, ms: f64, dms: f64, d: &[u32], am: &[u32], qv: &[f32], par: &[i32], emit: &[u32], t2: &[(u32, f32, u32, f32)]) {
+    use std::io::Write;
+    if let Some(f) = w {
+        let _ = writeln!(f, "{{\"rid\":{rid},\"src\":{src},\"g0\":{g0},\"rows\":{rows},\"ms\":{:.3},\"dms\":{:.3},\"d\":{:?},\"am\":{:?},\"q\":{:?},\"par\":{:?},\"emit\":{:?},\"t2\":{:?}}}", ms * 1e3, dms * 1e3, d, am, qv, par, emit, t2);
+    }
 }
 #[derive(Clone, Copy)]
 enum GuardAct { Ban(u32), Force(u32) }
@@ -230,8 +555,21 @@ fn dual_sam_lookup(
     min_cont: usize,
     hot_edit: bool,
 ) -> Vec<u32> {
+    dual_sam_lookup_ml(pmap, gmap, toks, plen, max_k, min_gram, min_cont, hot_edit).0
+}
+/// Same lookup, also returning the length of the matched suffix (0 when nothing was found).
+fn dual_sam_lookup_ml(
+    pmap: &std::collections::HashMap<u64, [u32; 4]>,
+    gmap: &std::collections::HashMap<u64, [u32; 2]>,
+    toks: &[u32],
+    plen: usize,
+    max_k: usize,
+    min_gram: usize,
+    min_cont: usize,
+    hot_edit: bool,
+) -> (Vec<u32>, usize) {
     let n = toks.len();
-    if max_k == 0 || n < 4 + min_cont { return vec![]; }
+    if max_k == 0 || n < 4 + min_cont { return (vec![], 0); }
     let k = gram4_key(&toks[n - 4..n]);
     let mut best_pos = 0usize;
     let mut best_ml = 0usize;
@@ -252,7 +590,7 @@ fn dual_sam_lookup(
     };
     if let Some(&cands) = pmap.get(&k) { for &c in &cands { if c != 0 { check(c, true); } } }
     if let Some(&cands) = gmap.get(&k) { for &c in &cands { if c != 0 { check(c, false); } } }
-    if best_ml < min_gram || best_pos == 0 { return vec![]; }
+    if best_ml < min_gram || best_pos == 0 { return (vec![], 0); }
     // Adaptive horizon: scales up to max_k (120) on strong verbatim match or hot edit-mode re-lock!
     let cap = if best_ml >= 10 || (hot_edit && best_is_prompt && best_ml >= 5) {
         max_k
@@ -265,7 +603,7 @@ fn dual_sam_lookup(
     };
     let lim = if best_is_prompt { plen } else { n.saturating_sub(best_ml) };
     let e = (best_pos + cap).min(lim);
-    if e >= best_pos + min_cont { toks[best_pos..e].to_vec() } else { vec![] }
+    if e >= best_pos + min_cont { (toks[best_pos..e].to_vec(), best_ml) } else { (vec![], 0) }
 }
 /// Marginal-gain prefix tree pruning: nodes in DraftTree are in descending p_reach order, so any prefix [0..k]
 /// is a valid connected optimal k-node subtree. Buckets k into {4, 6, 8, 10, 12} to keep CUDA graph cache tiny!
@@ -314,8 +652,8 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let surv_tau: f32 = std::env::var("FERRITE_DF_SURV_TAU").ok().and_then(|x| x.parse().ok()).unwrap_or(0.06);
     let use_tree = use_df && std::env::var("FERRITE_TREE").map(|v| v != "0").unwrap_or(true);
     let tree_b_greedy = env_usize("FERRITE_TREE_B", 10).clamp(2, TREE_MAX);
-    let tree_b_sampled = env_usize("FERRITE_TREE_B_SAMPLED", 10).clamp(2, TREE_MAX);
-    let tree_b_high = env_usize("FERRITE_TREE_B_HIGH", 14).clamp(2, TREE_MAX);
+    let tree_b_sampled = env_usize("FERRITE_TREE_B_SAMPLED", 12).clamp(2, TREE_MAX);
+    let tree_b_high = env_usize("FERRITE_TREE_B_HIGH", 16).clamp(2, TREE_MAX);
     let tree_ema_thresh: f32 = std::env::var("FERRITE_TREE_EMA").ok().and_then(|x| x.parse().ok()).unwrap_or(99.0);
     let c8_b = env_usize("FERRITE_DF_C8_B", 6);
     let c8_tau: f32 = std::env::var("FERRITE_DF_C8_TAU").ok().and_then(|x| x.parse().ok()).unwrap_or(surv_tau);
@@ -328,11 +666,11 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let think_guard = std::env::var("FERRITE_THINK_GUARD").map(|v| v != "0").unwrap_or(false);
     let guard_min = env_usize("FERRITE_THINK_GUARD_MIN", 96);
     let mut nguard = (0u64, 0u64);
-    let pld_sampled = use_pld && std::env::var("FERRITE_PLD_SAMPLED").map(|v| v != "0").unwrap_or(true);
+    let pld_sampled = use_pld && std::env::var("FERRITE_PLD_SAMPLED").map(|v| v != "0").unwrap_or(false);
     let pld_min_ema = std::env::var("FERRITE_PLD_MIN_EMA").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(2.0);
     let conf = std::env::var("FERRITE_MTP_CONF").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.6);
-    let spec_k = if use_df { m.dflash_block_size().saturating_sub(1).max(if use_pld { pld_k } else { 0 }) } else { env_usize("FERRITE_SPEC_K", 6) };
-    let spec_rows = env_usize("FERRITE_SPEC_ROWS", if nslot >= 32 { 512 } else { 256 });
+    let spec_k = if use_df { m.dflash_block_size().max(TREE_MAX).saturating_sub(1).max(if use_pld { pld_k } else { 0 }) } else { env_usize("FERRITE_SPEC_K", 6) };
+    let spec_rows = env_usize("FERRITE_SPEC_ROWS", if nslot >= 32 { 640 } else { 256 });
     eprintln!("ferrite: spec {} (k {spec_k}, row budget {spec_rows}, pld={use_pld}, adaptive={adaptive_df}, tree={use_tree}[g={tree_b_greedy},s={tree_b_sampled}])", if use_df { "dflash2" } else if use_mtp { "mtp" } else if spec { "ngram" } else { "off" });
     let mut slots: Vec<Option<Seq>> = (0..nslot).map(|_| None).collect();
     let prefix = std::env::var("FERRITE_PREFIX").map(|v| v != "0").unwrap_or(true);
@@ -341,7 +679,27 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let mut used = vec![0u64; nslot]; let mut tick = 0u64; let (mut nhit, mut nhit_tok) = (0u64, 0u64);
     eprintln!("ferrite: prefix cache {}", if prefix { "on" } else { "off" });
     let mut queue: std::collections::VecDeque<Job> = Default::default();
+    let replay_dir = std::env::var("FERRITE_REPLAY").ok();
+    // Payoff controller for a single greedy stream (0 = the fixed rules below, as before).
+    let ctl_on = use_df && std::env::var("FERRITE_CTL").map(|v| v != "0").unwrap_or(true);
+    // FERRITE_CTL_AB=1 (measurement): a request with an even `seed` runs without the controller, so both can share one server.
+    let ctl_ab = std::env::var("FERRITE_CTL_AB").is_ok();
+    let spec_ab = std::env::var("FERRITE_SPEC_AB").is_ok();
+    let ctl_cfg = CtlCfg {
+        use_pld, pld_sampled, use_tree: use_tree && std::env::var("FERRITE_CTL_TREE").map(|v| v != "0").unwrap_or(false),
+        pld_cap: pld_k.min(spec_rows.saturating_sub(1)).min(env_usize("FERRITE_CTL_PLD_ROWS", 31).clamp(5, CT_MAXR - 2) - 1), pld_n, maxpos, sub_hi,
+        tree_b: tree_b_greedy, tree_b_s: tree_b_sampled, tree_b_h: tree_b_high, sampled_b: env_usize("FERRITE_DF_SAMPLED_B", 8).clamp(2, TREE_MAX), tree_tau: tree_tau_g, tree_tau_s,
+        probe_every: env_usize("FERRITE_CTL_PROBE", 24) as u32, probe_len: env_usize("FERRITE_CTL_PROBE_LEN", 3) as u32,
+        gate: std::env::var("FERRITE_CTL_GATE").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0),
+        reuse: std::env::var("FERRITE_CTL_REUSE").map(|v| v != "0").unwrap_or(true),
+        reuse_gate: std::env::var("FERRITE_CTL_REUSE_GATE").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0),
+        debug: std::env::var("FERRITE_CTL_DEBUG").is_ok(),
+        tree_ab: ctl_ab && use_tree,
+    };
+    let mut costs = Costs::new();
+    eprintln!("ferrite: payoff controller {}", if ctl_on { "on (single stream greedy+sampled)" } else { "off" });
     let lprof = std::env::var("FERRITE_LOOP_PROF").is_ok();
+    let mut ldump = std::env::var("FERRITE_LOOP_DUMP").ok().and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
     let mut lp = [0.0f64; 6]; let mut lpn = 0u64; let mut lprows = 0u64; let mut lpld = [0u64; 3];
     let mut npass = 0u64; let mut nrows = 0u64; let mut nemit = 0u64; let mut tpass = 0.0f64; let mut tlog = Instant::now();
     loop {
@@ -372,19 +730,28 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             if hit > 0 { m.snapshot_slot(si, false)?; nhit += 1; nhit_tok += hit as u64; } else { m.reset_slot(si)?; cached[si] = None; }
             let seed = job.r.seed.unwrap_or(0x9E3779B97F4A7C15 ^ (job.t0.elapsed().as_nanos() as u64) ^ ((si as u64) << 32)) | 1;
             let toks = job.r.prompt.clone();
+            if let Ok(f) = std::env::var("FERRITE_DUMP_PROMPT") {
+                use std::io::Write;
+                if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+                    let _ = writeln!(fh, "{{\"name\":\"p{}\",\"prompt_token_ids\":{:?}}}", toks.len(), toks);
+                }
+            }
             let in_think0 = job.r.think_end.is_some();
             let mut sam_prompt = std::collections::HashMap::with_capacity(toks.len().min(65536));
             if use_pld {
                 for end in 4..=toks.len() { sam_prompt_push(&mut sam_prompt, &toks, end); }
             }
+            let forced: Option<Vec<u32>> = replay_dir.as_ref().and_then(|d| std::fs::read_to_string(format!("{d}/{}.tok", toks.len())).ok())
+                .map(|t| t.split_whitespace().filter_map(|x| x.parse().ok()).collect());
             let n_sub_p = toks.iter().filter(|&&t| tok_in_sub(t, sub_hi)).count();
-            let in_sub_vocab = sub_hi > 0 && n_sub_p * 10 >= toks.len() * 9;
+            let sub_miss_ema = if sub_hi > 0 && n_sub_p * 10 >= toks.len() * 9 { 0.0 } else { 1.0 };
             slots[si] = Some(Seq {
                 drafts: vec![], df_cands: vec![], df_q: vec![], job, next: hit, pos: hit, last: 0, ngen: 0,
                 t_first: None, rng: seed, rounds: 0, toks, drafted: 0, accepted: 0, cached: hit,
                 acc_ema: 4.5, is_pld: false, pld_ema: 2.5, pld_cool: 0, pld_back: 16,
                 in_think: in_think0, grams: Default::default(), guard_act: None, guard_hits: 0,
-                sam_prompt, sam_gen: Default::default(), pld_last_acc: 0, in_sub_vocab, draft_tree: None,
+                sam_prompt, sam_gen: Default::default(), pld_last_acc: 0, sub_miss_ema, draft_tree: None,
+                prof: Default::default(), pend_ms: 0.0, rid: tick, forced, ctl: Box::new(Ctl::new()),
             });
         }
         for s in slots.iter_mut() { if s.as_ref().map(|q| q.job.cancel.load(Ordering::Relaxed)).unwrap_or(false) { *s = None; } }
@@ -423,6 +790,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                             } else {
                                 am[u]
                             };
+                            let tok = q.forced.as_ref().and_then(|f| f.get(q.ngen + emit.len()).copied()).unwrap_or(tok);
                             emit.push(tok);
                             if q.ngen + emit.len() >= q.job.r.max_tokens || q.job.r.stop_ids.contains(&tok) || pos0 + emit.len() + 1 >= maxpos {
                                 break;
@@ -489,6 +857,14 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     }
                     q.drafted += (tr.n - 1) as u64;
                     let n_acc = emit.len().saturating_sub(1);
+                    if ldump.is_some() {
+                        let amv: Vec<u32> = (0..tr.n).map(|u| m.head_amax(u)).collect();
+                        let mut t2 = vec![];
+                        for &u in &path { let tk = m.topk64_of(u, 2)?; t2.push((tk[0].0, tk[0].1, tk[1].0, tk[1].1)); }
+                        dump_round(&mut ldump, q.rid, 1, q.ngen, tr.n, dt, q.pend_ms, &tr.toks[..tr.n], &amv, &tr.q[..tr.n], &tr.par[..tr.n], &emit, &t2);
+                    }
+                    q.ctl.update(&mut costs, pos0 + 1 > 2051, tr.n, (dt * 1e3) as f32, n_acc, emit.len(), (q.pend_ms * 1e3) as f32, &[], None);
+                    if lprof { prof_round(q, 1, tr.n, dt, n_acc, tr.n - 1, emit.len()); }
                     q.accepted += n_acc as u64;
                     q.acc_ema = 0.65 * q.acc_ema + 0.35 * (n_acc as f32);
                     nemit += emit.len() as u64;
@@ -501,7 +877,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                         let sent = q.job.out.send(Ev::Tok(t)).is_ok();
                         q.toks.push(t);
                         if use_pld { sam_gen_push(&mut q.sam_gen, &q.toks, q.toks.len()); }
-                        if q.in_sub_vocab && !tok_in_sub(t, sub_hi) { q.in_sub_vocab = false; }
+                        q.sub_miss_ema = 0.92 * q.sub_miss_ema + if tok_in_sub(t, sub_hi) { 0.0 } else { 0.08 };
                         q.last = t;
                         if q.in_think {
                             if Some(t) == q.job.r.think_end { q.in_think = false; }
@@ -533,6 +909,8 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     }
                     let any_fin = fin;
                     if fin {
+                        if lprof { prof_print(q); }
+                        if let Some(f) = ldump.as_mut() { use std::io::Write; let _ = f.flush(); }
                         let tf = q.t_first.unwrap();
                         let st = GenStats { prefill_s: (tf - q.job.t0).as_secs_f64(), decode_s: tf.elapsed().as_secs_f64(), rounds: q.rounds, drafted: q.drafted, accepted: q.accepted, cached: q.cached as u64 };
                         let _ = q.job.out.send(Ev::Done(st));
@@ -544,8 +922,11 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     lp[2] += tl.elapsed().as_secs_f64(); tl = Instant::now();
                     m.commit_tree(si, pos0, &path, &tr.toks)?;
                     lp[3] += tl.elapsed().as_secs_f64(); tl = Instant::now();
-                    // Draft next round for slot si (check PLD first, else DDTree)
-                    if let Some(q) = slots[si].as_mut() {
+                    // Draft next round for slot si under payoff controller (greedy & sampled!)
+                    let ctl_here = ctl_on && slots[si].as_ref().map(|q| !(ctl_ab && q.job.r.seed.map(|x| x % 2 == 0).unwrap_or(false))).unwrap_or(false);
+                    if ctl_here {
+                        ctl_draft(slots[si].as_mut().unwrap(), m, &costs, &ctl_cfg, si)?;
+                    } else if let Some(q) = slots[si].as_mut() {
                         q.drafts.clear(); q.df_cands.clear(); q.df_q.clear(); q.is_pld = false; q.draft_tree = None;
                         if q.guard_act.is_none() {
                             let is_g = q.job.r.temperature <= 1e-5;
@@ -570,9 +951,14 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                                 }
                             }
                             if !did_pld && q.pos + bsz < maxpos {
-                                let use_sub = sub_hi > 0 && q.in_sub_vocab;
+                                let use_sub = sub_hi > 0 && q.sub_miss_ema < 0.15;
                                 let want_tree = !is_g || q.acc_ema < tree_ema_thresh;
-                                let tb_use = if is_g { tree_b_greedy } else if q.job.r.temperature > 0.75 { tree_b_high } else { tree_b_sampled };
+                                let tb_base = if is_g { tree_b_greedy } else if q.job.r.temperature > 0.75 { tree_b_high } else { tree_b_sampled };
+                                let tb_use = if adaptive_df {
+                                    if q.acc_ema < 1.8 { tb_base.min(5) }
+                                    else if q.acc_ema < 2.6 { tb_base.min(8) }
+                                    else { tb_base }
+                                } else { tb_base };
                                 if want_tree && q.pos + tb_use < maxpos {
                                     let req = [(si, q.pos, q.last, q.job.r.temperature, is_g, q.job.r.top_p)];
                                     let trees = m.dflash_draft_tree(&req, bsz, tb_use, use_sub)?;
@@ -591,6 +977,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                         }
                     }
                     lp[4] += tl.elapsed().as_secs_f64();
+                    if let Some(q) = slots[si].as_mut() { q.pend_ms = tl.elapsed().as_secs_f64(); }
                     if lprof && any_fin {
                         let n = lpn.max(1) as f64;
                         eprintln!("ferrite: loop-prof {lpn} passes, {:.2} rows/pass, ms/pass: fwd {:.2} accept {:.2} absorb {:.2} commit {:.2} draft {:.2}", lprows as f64 / n, lp[0] * 1e3 / n, lp[1] * 1e3 / n, lp[2] * 1e3 / n, lp[3] * 1e3 / n, lp[4] * 1e3 / n);
@@ -607,9 +994,10 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             if let Some(q) = &slots[si] {
                 if q.next >= q.job.r.prompt.len() {
                     let room = q.job.r.max_tokens.saturating_sub(q.ngen + 1).min(maxpos.saturating_sub(q.pos + 2));
-                    let d = if kcap == 0 { vec![] }
+                    // FERRITE_SPEC_AB=1 (measurement): requests with an odd seed verify no drafts (one-row passes, as FERRITE_SPEC=off)
+                    let d = if kcap == 0 || (spec_ab && q.job.r.seed.map(|x| x % 2 == 1).unwrap_or(false)) { vec![] }
                             else if use_df {
-                                    let eff_k = if adaptive_df && !q.is_pld {
+                                    let eff_k = if q.ctl.made { kcap } else if adaptive_df && !q.is_pld {
                                         if live_dec == 1 && kcap >= 7 {
                                             if q.acc_ema < 2.2 { 3 } else if q.acc_ema < 3.4 { 5 } else { kcap }
                                         } else if live_dec > 16 {
@@ -694,6 +1082,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                         let _ = m.exact_head_range(base + n, (d.len() + 1) - n)?;
                     }
                     let tok = m.head_amax(base + n);
+                    let tok = q.forced.as_ref().and_then(|f| f.get(q.ngen + n).copied()).unwrap_or(tok);
                     emit.push(tok);
                     if tok != d[n] { break; }
                     n += 1;
@@ -702,9 +1091,19 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     if m.head_margin(base + n) < hmt {
                         let _ = m.exact_head_range(base + n, 1)?;
                     }
-                    emit.push(m.head_amax(base + n));
+                    let tok = m.head_amax(base + n);
+                    emit.push(q.forced.as_ref().and_then(|f| f.get(q.ngen + n).copied()).unwrap_or(tok));
                 }
                 q.drafted += d.len() as u64; q.accepted += n as u64;
+                if is_dec && q.ctl.made && rows.len() != nlog {
+                    // Shared pass (another stream or a prompt chunk): not a sample of this stream's own costs.
+                    q.ctl.made = false; q.ctl.left_ok = false; q.ctl.streak_k = 0;
+                }
+                if is_dec && q.ctl.made {
+                    if d.len() != q.ctl.cur_k { q.ctl.cur_k = d.len(); q.ctl.left.clear(); q.ctl.left_q.clear(); }
+                    let conf: Vec<f32> = if q.is_pld { vec![] } else { q.df_q.iter().take(d.len()).map(|a| a[0]).collect() };
+                    q.ctl.update(&mut costs, rows[base].pos + 1 > 2051, rows.len(), (dt * 1e3) as f32, n, n + 1, (q.pend_ms * 1e3) as f32, &conf, if n == d.len() { emit.last().copied() } else { None });
+                }
                 if is_dec && q.is_pld { q.pld_last_acc = n; }
                 if is_dec && !d.is_empty() && !q.is_pld {
                     let obs = if n == d.len() && d.len() < kcap { n as f32 + 1.5 } else { n as f32 };
@@ -738,6 +1137,11 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     emit.push(sample_from_dist(&dist, &mut q.rng));
                 }
                 q.drafted += d.len() as u64; q.accepted += n_acc as u64;
+                if q.ctl.made && rows.len() != nlog { q.ctl.made = false; q.ctl.streak_k = 0; }
+                if q.ctl.made {
+                    if d.len() != q.ctl.cur_k { q.ctl.cur_k = d.len(); }
+                    q.ctl.update(&mut costs, rows[base].pos + 1 > 2051, rows.len(), (dt * 1e3) as f32, n_acc, emit.len(), (q.pend_ms * 1e3) as f32, &[], None);
+                }
                 if !q.is_pld {
                     let obs = if n_acc == d.len() && d.len() < kcap { n_acc as f32 + 1.5 } else { n_acc as f32 };
                     q.acc_ema = 0.65 * q.acc_ema + 0.35 * obs;
@@ -759,6 +1163,18 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     target_dist(&lg, q.job.r.temperature, q.job.r.top_k, q.job.r.top_p)
                 };
                 emit.push(sample_from_dist(&dist, &mut q.rng));
+            }
+            if lprof || ldump.is_some() {
+                let src = if d.is_empty() { 3 } else if q.is_pld { 2 } else { 0 };
+                let nacc = emit.len().saturating_sub(1).min(d.len());
+                if ldump.is_some() {
+                    let amv: Vec<u32> = (0..nlog).map(|i| m.head_amax(base + i)).collect();
+                    let qv: Vec<f32> = if q.is_pld { vec![] } else { q.df_q.iter().take(d.len()).map(|a| a[0]).collect() };
+                    let mut t2 = vec![];
+                    if q.guard_act.is_none() { for i in 0..emit.len().min(nlog) { let tk = m.topk64_of(base + i, 2)?; t2.push((tk[0].0, tk[0].1, tk[1].0, tk[1].1)); } }
+                    dump_round(&mut ldump, q.rid, src, q.ngen, rows.len(), dt, q.pend_ms, &d, &amv, &qv, &[], &emit, &t2);
+                }
+                if lprof { prof_round(q, src, rows.len(), dt, nacc, d.len(), emit.len()); }
             }
             if is_dec {
                 keep.push((si, emit.len()));
@@ -782,7 +1198,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 let sent = q.job.out.send(Ev::Tok(t)).is_ok();
                 q.toks.push(t);
                 if use_pld { sam_gen_push(&mut q.sam_gen, &q.toks, q.toks.len()); }
-                if q.in_sub_vocab && !tok_in_sub(t, sub_hi) { q.in_sub_vocab = false; }
+                q.sub_miss_ema = 0.92 * q.sub_miss_ema + if tok_in_sub(t, sub_hi) { 0.0 } else { 0.08 };
                 q.last = t;
                 if q.in_think {
                     if Some(t) == q.job.r.think_end { q.in_think = false; }
@@ -813,6 +1229,8 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 if stop || !sent || q.ngen >= q.job.r.max_tokens || q.pos + 1 >= maxpos || q.job.cancel.load(Ordering::Relaxed) { fin = true; break; }
             }
             if fin {
+                if lprof { prof_print(q); }
+                if let Some(f) = ldump.as_mut() { use std::io::Write; let _ = f.flush(); }
                 let tf = q.t_first.unwrap();
                 let st = GenStats { prefill_s: (tf - q.job.t0).as_secs_f64(), decode_s: tf.elapsed().as_secs_f64(), rounds: q.rounds, drafted: q.drafted, accepted: q.accepted, cached: q.cached as u64 };
                 let _ = q.job.out.send(Ev::Done(st));
@@ -895,7 +1313,15 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             m.finish_commit();
         }
         lp[3] += tl.elapsed().as_secs_f64(); tl = Instant::now();
-        if use_df {
+        let ctl_si = if ctl_on && use_df {
+            let dec: Vec<usize> = (0..nslot).filter(|&si| slots[si].as_ref().map(|q| q.next >= q.job.r.prompt.len()).unwrap_or(false)).collect();
+            let pre = (0..nslot).any(|si| slots[si].as_ref().map(|q| q.next < q.job.r.prompt.len()).unwrap_or(false));
+            if dec.len() == 1 && !pre && slots[dec[0]].as_ref().map(|q| !(ctl_ab && q.job.r.seed.map(|x| x % 2 == 0).unwrap_or(false))).unwrap_or(false) { Some(dec[0]) } else { None }
+        } else { None };
+        if let Some(si) = ctl_si {
+            ctl_draft(slots[si].as_mut().unwrap(), m, &costs, &ctl_cfg, si)?;
+        } else if use_df {
+            for q in slots.iter_mut().flatten() { q.ctl.made = false; }
             let live_after = (0..nslot).filter(|&si| slots[si].as_ref().map(|q| q.next >= q.job.r.prompt.len()).unwrap_or(false)).count().max(1);
             let bsz = if adaptive_df && live_after > 16 { m.dflash_block_size().min(c64_b) }
                       else if adaptive_df && live_after >= 6 { m.dflash_block_size().min(c8_b) }
@@ -941,9 +1367,13 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             };
             if single_tree_ok {
                 let (si, pos, last, temp, is_g, top_p) = df_reqs[0];
-                let tb = if is_g { tree_b_greedy } else if temp > 0.75 { tree_b_high } else { tree_b_sampled };
+                let ema = slots[si].as_ref().map(|q| q.acc_ema).unwrap_or(3.0);
+                let tb_base = if is_g { tree_b_greedy } else if temp > 0.75 { tree_b_high } else { tree_b_sampled };
+                let tb = if adaptive_df {
+                    if ema < 1.8 { tb_base.min(5) } else if ema < 2.6 { tb_base.min(8) } else { tb_base }
+                } else { tb_base };
                 if pos + tb < maxpos {
-                    let use_sub = sub_hi > 0 && slots[si].as_ref().map(|q| q.in_sub_vocab).unwrap_or(false);
+                    let use_sub = sub_hi > 0 && slots[si].as_ref().map(|q| q.sub_miss_ema < 0.15).unwrap_or(false);
                     let trees = m.dflash_draft_tree(&[(si, pos, last, temp, is_g, top_p)], bsz, tb, use_sub)?;
                     if let Some(mut tr) = trees.into_iter().next() {
                         prune_tree(&mut tr, if is_g { tree_tau_g } else { tree_tau_s }, if is_g { 4 } else { 6 });
@@ -951,7 +1381,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     }
                 }
             } else if !df_reqs.is_empty() {
-                let n_sub = df_reqs.iter().filter(|&&(si, _, _, _, _, _)| slots[si].as_ref().map(|q| q.in_sub_vocab).unwrap_or(false)).count();
+                let n_sub = df_reqs.iter().filter(|&&(si, _, _, _, _, _)| slots[si].as_ref().map(|q| q.sub_miss_ema < 0.15).unwrap_or(false)).count();
                 let use_sub = sub_hi > 0 && if df_reqs.len() >= 8 { n_sub * 10 >= df_reqs.len() * 8 } else { n_sub == df_reqs.len() };
                 let out = m.dflash_draft(&df_reqs, &unifs, bsz, use_sub)?;
                 let tau_eff = if live_after > 16 { 0.0 } else if live_after >= 6 { c8_tau } else { surv_tau };
@@ -982,6 +1412,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             }
         }
         lp[4] += tl.elapsed().as_secs_f64();
+        { let dms = tl.elapsed().as_secs_f64(); for q in slots.iter_mut().flatten() { q.pend_ms = dms; } }
         if lprof && any_fin {
             let n = lpn.max(1) as f64;
             eprintln!("ferrite: loop-prof {lpn} passes, {:.2} rows/pass, ms/pass: fwd {:.2} accept {:.2} absorb {:.2} commit {:.2} draft {:.2}", lprows as f64 / n, lp[0] * 1e3 / n, lp[1] * 1e3 / n, lp[2] * 1e3 / n, lp[3] * 1e3 / n, lp[4] * 1e3 / n);
