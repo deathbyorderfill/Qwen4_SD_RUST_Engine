@@ -7,23 +7,28 @@ Zero-dependency Rust + custom Blackwell (`sm_121a`) CUDA inference engine built 
 - **Bit-identical row-invariant greedy decode (`FERRITE_ROWINV=1`)**: speculative verify passes (`K = 2..31`) produce the exact same tokens and top-8 logits as 1-row `FERRITE_SPEC=off` decode (`test-rowseq` PASS, 0 flips).
 - **Lossless 0-TV sampled speculative decoding**: DDTree + TreeWY optimal deterministic tree coupling for `temperature > 0`.
 
-## Benchmarks (One DGX Spark GB10, `Dark-Frost-35B-NVFP4` + `DFlash2 B=8`)
+## Benchmarks (One DGX Spark GB10, 100% Lossless MX8 Defaults + `DFlash2 B=8`)
 
-Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at `temperature=1.0, top_p=0.95, top_k=20`, thinking high, 2048 out, 3-seed mean):
+Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at `temperature=1.0, top_p=0.95, top_k=20`, thinking high, 3-seed mean; Aldrise numbers are recorded runs on the same DGX Spark GB10):
 
-| Benchmark | Throughput |
-|---|---:|
-| **Cold Boot** | **~13.8 s** |
-| **`1k` coding** | **187.7 tok/s** (`195.1` `C=1`) |
-| **`1k` prose** | **112.3 tok/s** (`113.4` base) |
-| **`1k` editing** | **232.4 tok/s** |
-| **`128k` coding** | **187.0 tok/s** |
-| **`128k` prose** | **101.2 tok/s** |
-| **`128k` editing** | **223.6 tok/s** |
-| **`128k` prefill** | **6,396 tok/s** (`6,675` raw 4k chunk) |
-| **`4-stream` aggregate** | **237.1 tok/s** |
-| **`8-stream` aggregate** | **293.4 tok/s** |
-| **AIME high-effort (`T=1.0, p=0.95, k=20`)** | **187.2 tok/s** (`196.9` base, peak `211.6`) |
+| Benchmark | Ferrite Base NVFP4 | Ferrite Dark-Frost (default) | Aldrise (recorded) |
+|---|---:|---:|---:|
+| **Cold Boot** | **~13.8 s** | **~13.8 s** | — |
+| **GSM8K-150 Accuracy** | **98.67%** (`148/150`) | **98.00%** (`147/150`) | — |
+| **`1k` coding** | **212.7 tok/s** (`221.8` `C=1`) | 187.7 tok/s (`195.1` `C=1`) | 164–206 tok/s |
+| **`1k` prose** | **119.2 tok/s** | 112.3 tok/s | 124–135 tok/s |
+| **`1k` editing** | 221.2 tok/s | **232.4 tok/s** | — |
+| **`128k` coding** | **220.0 tok/s** | 187.0 tok/s | — |
+| **`128k` prose** | **104.8 tok/s** | 101.2 tok/s | — |
+| **`128k` editing** | **234.3 tok/s** | 223.6 tok/s | — |
+| **`128k` prefill** | 6,384 tok/s (`6,535` 4k chunk) | 6,396 tok/s | 8,100–10,000 tok/s |
+| **`4-stream` aggregate** | **246.0 tok/s** | 237.1 tok/s | — |
+| **`8-stream` aggregate** | **317.4 tok/s** | 293.4 tok/s | — |
+| **AIME high-effort (`T=1.0, p=0.95, k=20`)** | **222.7 tok/s** (peak `228.7`) | 187.2 tok/s | 247.5 tok/s (16k out) |
+
+![Ferrite Base NVFP4 & Dark-Frost vs Aldrise](bench/ferrite_base_vs_darkfrost_vs_aldrise.png)
+
+### Optimization Progress (Before vs After)
 
 ![Before vs After Benchmark Comparison](bench/ferrite_opt_before_vs_after.png)
 
