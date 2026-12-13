@@ -25,6 +25,8 @@ Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at
 | **`8-stream` aggregate** | **293.4 tok/s** |
 | **AIME high-effort (`T=1.0, p=0.95, k=20`)** | **187.2 tok/s** (`196.9` base, peak `211.6`) |
 
+![Before vs After Benchmark Comparison](bench/ferrite_opt_before_vs_after.png)
+
 ## Architecture & Key Optimizations
 
 - **Row-Shape-Invariant Decode & Determinism** ([src/tc.rs](src/tc.rs), [src/model.rs](src/model.rs), [kernels/fwdb.cu](kernels/fwdb.cu)):
