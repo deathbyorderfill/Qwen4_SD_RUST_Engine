@@ -1,4 +1,4 @@
-# ferrite-qwen4
+Qwen4
 
 Zero-dependency Rust + custom Blackwell (`sm_121a`) CUDA inference engine built from scratch for **Qwen4-35B-A3B-NVFP4** (and compatible checkpoints such as **Dark-Frost-35B-NVFP4**) + **DFlash2** on a single **NVIDIA DGX Spark (GB10, 48 SMs, 24 MiB L2, 121.6 GiB unified LPDDR5X)**.
 
