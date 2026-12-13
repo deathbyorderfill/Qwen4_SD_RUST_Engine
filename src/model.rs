@@ -32,6 +32,9 @@ const PLE_HD: usize = 128;
 const PLE_SHARD_ROWS: usize = 1250028;
 pub const VOCAB: usize = 248320;
 const EOS: i64 = 248044;
+/// FP4-screened head: candidates re-scored per logit row, and the most logit rows a pass may have to use it.
+const H2_K: usize = 256;
+const H2_MAXNL: usize = 31;
 
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
@@ -141,6 +144,12 @@ pub struct Model {
     pub bat: Option<Batch>,
     mtp: Option<Mtp>,
     dflash: Option<crate::dflash::DFlash2>,
+    /// Execution order: virtual layer -> weight layer. Identity unless FERRITE_LOOP=a-b repeats a core block
+    /// (FERRITE_LOOP_PASSES total passes); each virtual layer has its own recurrent state / KV cache.
+    vl: Vec<usize>,
+    /// Virtual indices where an extra pass starts / the index after it ends, for the FERRITE_LOOP_ALPHA blend.
+    loop_marks: Vec<(usize, usize, f32)>,
+    loop_alpha: f32,
 }
 
 fn launch(f: &Func, grid: u32, block: u32, smem: u32, s: &Stream, a: &mut [*mut c_void]) -> R<()> {
@@ -157,15 +166,17 @@ pub struct Row { pub slot: usize, pub tok: u32, pub pos: usize, pub logits: bool
 
 struct Kb {
     bf: Vec<Func>, fp4: Vec<Func>,
-    embed: Func, to_bf16: Func, hc_norm: Func, hc_inject: Func, hc_act: Func, hc_mix: Func, hc_mixp: Func, hc_wb: Func, hc_wb_norm: Func, hc_wb_norm_s4: Func,
+    embed: Func, to_bf16: Func, hc_norm: Func, hc_inject: Func, hc_act: Func, hc_act_mx8: Func, hc_mix: Func, hc_mixp: Func, hc_wb: Func, hc_wb_norm: Func, hc_wb_norm_s4: Func, hc_wb_rinv: Func, hc_wb_rinv_v4: Func, ple_nr_x: Func, ple_conv_x: Func, ple_tail_x: Func,
     gdn_conv: Func, gdn_conv_par: Func, gdn_head: Func, conv_commit: Func, gdn_commit: Func,
-    gpre: Func, gscan: Func, gscan_w32: Func, gpost: Func, gcommit2: Func, ccommit2: Func, gcommit_all: Func, ccommit_all: Func,
-    gwy_prep: Func, gwy_recur: Func,
-    attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_direct: Func, attn_comb: Func,
+    gpre: Func, gscan: Func, gscan_w32: Func, gscan_k4: Func, gscan_lazy_k4: Func, gpost: Func, gcommit2: Func, ccommit2: Func, gcommit_all: Func, ccommit_all: Func,
+    gwy_prep: Func, gwy_recur: Func, gwy_prep_f: Func, gwy_recur_f: Func, gpre_gb_f: Func, gdn_conv_par_f: Func, gwy_combo_f: Func,
+    attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_direct: Func, attn_tc_direct_x2: Func, attn_tc_direct_abl: Func, attn_tc_fa8: Func, attn_tc_fa8_seg: Func, attn_tc_qsa_union8: Func, attn_tc_qsa_union4: Func, attn_comb: Func,
     qprep: Func, qpool: Func, qsel: Func, qscore_tc: Func, qscore_graph: Func, qtopk: Func,
-    topk: Func, topk_h16: Func, swiglu: Func, swiglu_h16: Func, ple: Func, ple_commit: Func, pleg: Func,
-    gather: Func, argmax: Func, skred: Func, tk64_p1: Func, tk64_p2: Func,
-    rms: Func, addst: Func, gsd: Func, btab: Func, amaxp: Func,
+    ple_apply_tree: Func, ple_commit_tree: Func, gdn_conv_tree: Func, gdn_treewy: Func, gdn_commit_tree_all: Func, gdn_conv_commit_tree_all: Func,
+    attn_prep_tree: Func, attn_tc_tree: Func, attn_kv_compact_tree: Func, qsa_prep_tree: Func,
+    topk: Func, topk_h16: Func, swiglu: Func, swiglu_h16: Func, shared_swiglu: Func, ple: Func, ple_commit: Func, pleg: Func,
+    gather: Func, argmax: Func, skred: Func, tk64_p1: Func, tk64_p2: Func, tk_hist: Func, tk_collect: Func, tk_rank: Func, h2_rescore: Func,
+    rms: Func, addst: Func, gsd: Func, btab: Func, amaxp: Func, lerp: Func,
 }
 struct LayerSlots {
     conv: Option<DBuf>, st: Option<DBuf>,
@@ -173,22 +184,25 @@ struct LayerSlots {
     snap_conv: Option<DBuf>, snap_st: Option<DBuf>,
 }
 pub struct Bb {
-    h: DBuf, normed: DBuf, dn: DBuf, act256: DBuf, inj_a: DBuf, inj_m: DBuf, up: DBuf, mixed: DBuf, mixed_h16: DBuf,
+    h: DBuf, normed: DBuf, rinv: DBuf, dn: DBuf, act256: DBuf, inj_a: DBuf, inj_m: DBuf, up: DBuf, mixed: DBuf, mixed_h16: DBuf,
     p_qkv: DBuf, z: DBuf, ba: DBuf, gact: DBuf, gout: DBuf, branch: DBuf, sd_out: DBuf,
     qg: DBuf, kf: DBuf, vf: DBuf, qout: DBuf, gated: DBuf,
     rlog: DBuf, slog: DBuf, gu_out: DBuf, eact: DBuf, dn_out: DBuf, wts: DBuf, ids: DBuf, gu_tab: DBuf, dn_tab: DBuf,
     sgo: DBuf, suo: DBuf, sact: DBuf, emb: DBuf, keys: DBuf, vals: DBuf,
     lmx: DBuf, pub logits: DBuf, amax: DBuf, margin: DBuf, meta: DBuf,
     iqk: DBuf, iq: DBuf, qkeys: DBuf, sel: DBuf, ncomp: DBuf,
-    gbuf: DBuf, dbuf: DBuf, kbuf: DBuf, curb: DBuf, gbuf_p: DBuf, kbuf_p: DBuf, nrb: DBuf, cseg: DBuf, skp: DBuf,
+    gbuf: DBuf, dbuf: DBuf, kbuf: DBuf, gbuf2: DBuf, dbuf2: DBuf, kbuf2: DBuf, pend_gdn: DBuf, curb: DBuf, gbuf_p: DBuf, kbuf_p: DBuf, nrb: DBuf, cseg: DBuf, skp: DBuf,
     mhs: DBuf, men: DBuf, meo: DBuf, mhn: DBuf, mhsp: DBuf, gidx: DBuf, pmax: DBuf, pids: DBuf,
     apart: DBuf, aml: DBuf, gq: DBuf, gbeta: DBuf, gy: DBuf,
     gdn_ents: DBuf, n_gdn: usize,
-    tk_tmp_i: DBuf, tk_tmp_v: DBuf, tk_out_i: DBuf, tk_out_v: DBuf,
+    attn_ents: DBuf, n_attn: usize, tree_meta: DBuf,
+    tk_tmp_i: DBuf, tk_tmp_v: DBuf, tk_out_i: DBuf, tk_out_v: DBuf, tkp: DBuf, tk_hist: DBuf, tk_cnt: DBuf, tk_cv: DBuf, tk_ci: DBuf,
+    h2_w: DBuf, h2_s: DBuf, h2_y: DBuf,
     wy_w: DBuf, wy_u: DBuf, wy_a: DBuf, wy_kdec: DBuf, wy_qs: DBuf, wy_gs: DBuf, wy_meta: DBuf, wy_max_ch: usize,
 }
 pub struct Batch {
     _m: Module,
+    _mx: Module,
     k: Kb,
     pub mmax: usize,
     pub vcap: usize,
@@ -202,6 +216,12 @@ pub struct Batch {
     h_meta: Pinned,
     h_pids: Pinned,
     h_cseg: Pinned,
+    h_pend_gdn: Pinned,
+    pend_gdn: Vec<(i32, i32)>,
+    gbuf_cur: usize,
+    pend_gdn_buf: usize,
+    lazy_gdn: bool,
+    h_tree_meta: Pinned,
     h_amax: Pinned,
     h_margin: Pinned,
     last_nl: std::cell::Cell<usize>,
@@ -210,12 +230,26 @@ pub struct Batch {
     head_fallbacks: std::cell::Cell<u64>,
     h_tk_i: Pinned,
     h_tk_v: Pinned,
+    h_tkp: Pinned,
+    h_h2y: Pinned,
+    /// FP4-screened head: screen all rows with the NVFP4 lm_head, re-score the top H2_K candidates exactly (MXFP8).
+    head2: bool,
+    h2_maxnl: usize,
+    h2_margin_g: f32,
+    h2_margin_s: f32,
+    h2_rows: std::cell::Cell<usize>,
+    h2_top: std::cell::RefCell<Vec<(Vec<(u32, f32)>, f32)>>,
+    h2_stats: std::cell::Cell<(u64, u64, u64)>,
+    /// Sampled passes: compute the exact top-64 of every logit row inside the pass (one readback instead of one per token).
+    want_tk: std::cell::Cell<bool>,
+    tk_rows: std::cell::Cell<usize>,
     h_wy_meta: Pinned,
     pub long_rows: u64,
     pub qsa: bool,
     attn_tc: bool,
     gdn_scan_min: usize,
     gdn_wy_min: usize,
+    st_bytes: usize,
     hc_perm: bool,
     prof: Option<std::cell::RefCell<(Instant, Vec<(&'static str, f64, u64)>, u64)>>,
     last_seg: Vec<(usize, usize, usize)>,
@@ -230,8 +264,10 @@ pub struct Batch {
     prs: DBuf,
     graphs: Option<std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool, bool), cuda::Graph>>>,
     graph_max: usize,
+    tgraphs: Option<std::cell::RefCell<std::collections::HashMap<(usize, bool, bool, bool), cuda::Graph>>>,
     mgraphs: Option<std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, bool), cuda::Graph>>>,
     mls: Option<LayerSlots>,
+    loop_save: Option<DBuf>,
 }
 
 fn pick_mt(k: usize) -> usize { for mt in [16usize, 8, 4, 2] { if mt * k * 2 <= 96 * 1024 { return mt; } } 1 }
@@ -557,47 +593,84 @@ impl Model {
             eprintln!("ferrite: expanded NVFP2 lm20 experts -> bit-exact E2M1 ({nl} layers) in {:.2} s", t_lm20.elapsed().as_secs_f64());
         }
         eprintln!("ferrite: Model::load complete in {:.2} s (ple_gpu={ple_gpu}, mtp={want_mtp}, fp2d8_gu={n_gu_fp2}/{nl}, fp2d8_dn={n_dn_fp2}/{nl}, h16={use_h16}, lm20={is_lm20})", t_load.elapsed().as_secs_f64());
-        Ok(Model { _d: d, view: v, _w: w, _lm20_bufs: lm20_bufs, use_h16, s, layers, ple, embed, fin, lm_head, lm_head_fp4, head_margin, inv_freq, bat: None, mtp, dflash: None })
+        let mut vl: Vec<usize> = (0..layers.len()).collect();
+        let mut loop_marks = vec![];
+        let loop_alpha = std::env::var("FERRITE_LOOP_ALPHA").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
+        if let Ok(spec) = std::env::var("FERRITE_LOOP") {
+            let (a, b) = spec.split_once('-').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))).ok_or("FERRITE_LOOP must be a-b")?;
+            let passes = env_usize("FERRITE_LOOP_PASSES", 2).max(1);
+            let loop_gate1 = std::env::var("FERRITE_LOOP_GATE1").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
+            if a < 2 || b < a || b + 1 >= layers.len() { return Err("FERRITE_LOOP: need 2 <= a <= b < last layer".into()); }
+            vl = (0..a).collect();
+            for p in 0..passes {
+                let st = vl.len();
+                vl.extend(a..=b);
+                // Blend factor of this pass's update: FERRITE_LOOP_GATE1 for the first pass (GLM-5.4-style conservative first write;
+                // 0 = the unlooped model exactly), FERRITE_LOOP_ALPHA for the extra passes.
+                let g = if p == 0 { loop_gate1 } else { loop_alpha };
+                if g != 1.0 { loop_marks.push((st, vl.len(), g)); }
+            }
+            vl.extend(b + 1..layers.len());
+            eprintln!("ferrite: LOOPED core layers {a}..={b} x{passes} (gate1 {loop_gate1}, alpha {loop_alpha}) -> {} virtual layers", vl.len());
+        }
+        Ok(Model { _d: d, view: v, _w: w, _lm20_bufs: lm20_bufs, use_h16, s, layers, ple, embed, fin, lm_head, lm_head_fp4, head_margin, inv_freq, bat: None, mtp, dflash: None, vl, loop_marks, loop_alpha })
     }
 
     pub fn enable_batch(&mut self, nslot: usize, maxpos: usize, mmax: usize) -> R<()> {
         let m = Module::load(cuda::cubin("fwdb"))?;
         let f = |n: &str| -> R<Func> {
             let f = m.func(n)?;
-            if n.contains("gemm") || n == "gdn_head_b" || n == "ple_apply_b" {
+            if n.contains("gemm") || n == "gdn_head_b" || n == "ple_apply_b" || n == "ple_apply_tree_b" || n == "attn_tc_qsa_union8" || n == "attn_tc_qsa_union4" || n == "attn_tc_fa8" || n == "attn_tc_fa8_seg" {
                 f.set_max_dyn_smem(if n.contains("gemm") { 96 * 1024 } else { 66 * 1024 })?;
-            } else if n == "gdn_wy_prep_b" || n == "gdn_wy_recur_b" {
+            } else if n.starts_with("gdn_wy_") {
                 f.set_max_dyn_smem(48 * 1024)?;
             }
             Ok(f)
         };
+        let mx = Module::load(cuda::cubin("hcx"))?;
+        let gdn_fp16 = env_bool("FERRITE_GDN_FP16", true);
+        let st_bytes: usize = if gdn_fp16 { 2 } else { 4 };
         let k = Kb {
+            ple_nr_x: mx.func("ple_nr_x")?, ple_conv_x: mx.func("ple_conv_x")?, ple_tail_x: mx.func("ple_tail_x")?,
             bf: vec![f("bf16_gemm_m1")?, f("bf16_gemm_m2")?, f("bf16_gemm_m4")?, f("bf16_gemm_m8")?, f("bf16_gemm_m16")?],
             fp4: vec![f("fp4_gemm_m1")?, f("fp4_gemm_m2")?, f("fp4_gemm_m4")?, f("fp4_gemm_m8")?, f("fp4_gemm_m16")?],
-            embed: f("embed_b")?, to_bf16: f("to_bf16_b")?, hc_norm: f("hc_norm_b")?, hc_inject: f("hc_inject_b")?, hc_act: f("hc_act_b")?,
-            hc_mix: f("hc_mix_b")?, hc_mixp: f("hc_mix_p")?, hc_wb: f("hc_writeback_b")?, hc_wb_norm: f("hc_wb_norm_b")?, hc_wb_norm_s4: f("hc_wb_norm_s4_b")?,
+            embed: f("embed_b")?, to_bf16: f("to_bf16_b")?, hc_norm: f("hc_norm_b")?, hc_inject: f("hc_inject_b")?, hc_act: f("hc_act_b")?, hc_act_mx8: f("hc_act_mx8_b")?,
+            hc_mix: f("hc_mix_b")?, hc_mixp: f("hc_mix_p")?, hc_wb: f("hc_writeback_b")?, hc_wb_norm: f("hc_wb_norm_b")?, hc_wb_norm_s4: f("hc_wb_norm_s4_b")?, hc_wb_rinv: f("hc_wb_rinv_b")?, hc_wb_rinv_v4: f("hc_wb_rinv_v4_b")?,
             gdn_conv: f("gdn_conv_b")?, gdn_conv_par: f("gdn_conv_par_b")?, gdn_head: f("gdn_head_b")?, conv_commit: f("gdn_conv_commit_b")?, gdn_commit: f("gdn_commit_b")?,
-            gpre: f("gdn_pre_b")?, gscan: f("gdn_scan_b")?, gscan_w32: f("gdn_scan_w32_b")?, gpost: f("gdn_post_b")?, gcommit2: f("gdn_commit2_b")?, ccommit2: f("gdn_conv_commit2_b")?,
-            gcommit_all: f("gdn_commit_all_b")?, ccommit_all: f("gdn_conv_commit_all_b")?,
-            gwy_prep: f("gdn_wy_prep_b")?, gwy_recur: f("gdn_wy_recur_b")?,
-            attn_prep: f("attn_prep_b")?, attn: f("attn_b")?, attn_tc: f("attn_tc_b")?, attn_tc_direct: f("attn_tc_direct_b")?, attn_comb: f("attn_tc_combine_b")?,
+            gpre: f("gdn_pre_b")?, gscan: f("gdn_scan_b")?, gscan_w32: f("gdn_scan_w32_b")?,
+            gscan_k4: f(if gdn_fp16 { "gdn_scan_k4_h16_b" } else { "gdn_scan_k4_b" })?,
+            gscan_lazy_k4: f(if gdn_fp16 { "gdn_lazy_scan_k4_h16_b" } else { "gdn_lazy_scan_k4_b" })?,
+            gpost: f("gdn_post_b")?, gcommit2: f("gdn_commit2_b")?, ccommit2: f("gdn_conv_commit2_b")?,
+            gcommit_all: f(if gdn_fp16 { "gdn_commit_all_h16_b" } else { "gdn_commit_all_b" })?, ccommit_all: f("gdn_conv_commit_all_b")?,
+            gwy_prep: f("gdn_wy_prep_b")?,
+            gwy_recur: f(if gdn_fp16 { "gdn_wy_recur_f_h16" } else { "gdn_wy_recur_b" })?,
+            gwy_prep_f: f("gdn_wy_prep_f")?,
+            gwy_recur_f: f(if gdn_fp16 { "gdn_wy_recur_f_h16" } else { "gdn_wy_recur_f" })?,
+            gpre_gb_f: f("gdn_pre_gb_f")?, gdn_conv_par_f: f("gdn_conv_par_f")?,
+            gwy_combo_f: f(if gdn_fp16 { "gdn_wy_combo_f_h16" } else { "gdn_wy_combo_f" })?,
+            attn_prep: f("attn_prep_b")?, attn: f("attn_b")?, attn_tc: f("attn_tc_b")?, attn_tc_direct: f("attn_tc_direct_b")?, attn_tc_direct_x2: f("attn_tc_direct_x2")?, attn_tc_direct_abl: f("attn_tc_direct_abl")?, attn_tc_fa8: f("attn_tc_fa8")?, attn_tc_fa8_seg: f("attn_tc_fa8_seg")?, attn_tc_qsa_union8: f("attn_tc_qsa_union8")?, attn_tc_qsa_union4: f("attn_tc_qsa_union4")?, attn_comb: f("attn_tc_combine_b")?,
             qprep: f("qsa_prep_b")?, qpool: f("qsa_pool_b")?, qsel: f("qsa_select_b")?, qscore_tc: f("qsa_score_tc_b")?, qscore_graph: f("qsa_score_graph_b")?, qtopk: f("qsa_topk512_b")?,
-            topk: f("moe_topk_b")?, topk_h16: f("moe_topk_h16_b")?, swiglu: f("moe_swiglu_b")?, swiglu_h16: f("moe_swiglu_h16_b")?, ple: f("ple_apply_b")?, ple_commit: f("ple_commit_b")?, pleg: f("ple_gather_b")?,
+            ple_apply_tree: f("ple_apply_tree_b")?, ple_commit_tree: f("ple_commit_tree_b")?, gdn_conv_tree: f("gdn_conv_tree_b")?,
+            gdn_treewy: f(if gdn_fp16 { "gdn_treewy_h16_b" } else { "gdn_treewy_b" })?,
+            gdn_commit_tree_all: f(if gdn_fp16 { "gdn_commit_tree_all_h16_b" } else { "gdn_commit_tree_all_b" })?, gdn_conv_commit_tree_all: f("gdn_conv_commit_tree_all_b")?,
+            attn_prep_tree: f("attn_prep_tree_b")?, attn_tc_tree: f("attn_tc_tree_b")?, attn_kv_compact_tree: f("attn_kv_compact_tree_b")?, qsa_prep_tree: f("qsa_prep_tree_b")?,
+            topk: f("moe_topk_b")?, topk_h16: f("moe_topk_h16_b")?, swiglu: f("moe_swiglu_b")?, swiglu_h16: f("moe_swiglu_h16_b")?, shared_swiglu: f("shared_swiglu_b")?, ple: f("ple_apply_b")?, ple_commit: f("ple_commit_b")?, pleg: f("ple_gather_b")?,
             gather: f("gather_rows")?, argmax: f("argmax_b")?, skred: f("splitk_reduce")?,
-            tk64_p1: f("target_topk64_p1")?, tk64_p2: f("target_topk64_p2")?,
-            rms: f("rmsnorm_rows")?, addst: f("mtp_add_streams")?, gsd: f("gather_sd")?, btab: f("bf16_tab_gemv")?, amaxp: f("argmax_p")?,
+            tk64_p1: f("target_topk64_p1")?, tk64_p2: f("target_topk64_p2")?, tk_hist: f("target_tk_hist")?, tk_collect: f("target_tk_collect")?, tk_rank: f("target_tk_rank")?, h2_rescore: f("h2_rescore_mx8_b")?,
+            rms: f("rmsnorm_rows")?, addst: f("mtp_add_streams")?, gsd: f("gather_sd")?, btab: f("bf16_tab_gemv")?, amaxp: f("argmax_p")?, lerp: f("loop_lerp_b")?,
         };
         if maxpos % 4 != 0 { return Err("maxpos must be a multiple of 4".into()); }
         let z = |n: usize| -> R<DBuf> { let b = DBuf::new(n)?; b.zero()?; Ok(b) };
-        let mut ls = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
+        let mut ls = Vec::with_capacity(self.vl.len());
+        let nvl = self.vl.len();
+        for l in self.vl.iter().map(|&w| &self.layers[w]) {
             ls.push(match &l.mix {
                 Mix::Gdn { .. } => LayerSlots {
                     conv: Some(z(nslot * 3 * SD * 2)?),
-                    st: Some(z(nslot * GDN_NV * 128 * 128 * 4)?),
+                    st: Some(z(nslot * GDN_NV * 128 * 128 * st_bytes)?),
                     kc: None, vc: None, ikc: None, pooled: None,
                     snap_conv: Some(z(nslot * 3 * SD * 2)?),
-                    snap_st: Some(z(nslot * GDN_NV * 128 * 128 * 4)?),
+                    snap_st: Some(z(nslot * GDN_NV * 128 * 128 * st_bytes)?),
                 },
                 Mix::Attn { .. } => LayerSlots {
                     conv: None, st: None,
@@ -608,24 +681,35 @@ impl Model {
             });
         }
         let mm = mmax;
-        let vcap = env_usize("FERRITE_VCAP", 64).max(64).min(mm);
+        let vcap_def = if nslot >= 32 { 512 } else { 256 };
+        let vcap = env_usize("FERRITE_VCAP", vcap_def).max(64).min(mm);
         let qsa_b = env_usize("FERRITE_QSA_B", 128).max(64).min(mm);
         let attn_tc = env_bool("FERRITE_ATTN_TC", true);
         let skp_bytes = if env_bool("FERRITE_TC_PLANFREE", false) { (48 << 10) * 4 * mm.max(64) } else if mm >= 1024 { 32 << 20 } else { 16 << 20 };
         #[repr(C)] #[derive(Clone, Copy)]
         struct GdnEnt { st: u64, conv: u64, li: i32, pad: i32 }
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct AttnCompactEnt { kc: u64, vc: u64, ikc: u64, pad: u64 }
         let mut gents = Vec::new();
+        let mut aents = Vec::new();
+        let qsa = env_bool("FERRITE_QSA", true);
         for (li, lsl) in ls.iter().enumerate() {
             if let (Some(c), Some(st)) = (&lsl.conv, &lsl.st) {
                 gents.push(GdnEnt { st: st.ptr, conv: c.ptr, li: li as i32, pad: 0 });
             }
+            if let (Some(kc), Some(vc)) = (&lsl.kc, &lsl.vc) {
+                let ikc = if qsa { lsl.ikc.as_ref().map(|b| b.ptr).unwrap_or(0) } else { 0 };
+                aents.push(AttnCompactEnt { kc: kc.ptr, vc: vc.ptr, ikc, pad: 0 });
+            }
         }
         let n_gdn = gents.len();
         let gdn_ents = if gents.is_empty() { z(32)? } else { DBuf::from_slice(&gents)? };
+        let n_attn = aents.len();
+        let attn_ents = if aents.is_empty() { z(32)? } else { DBuf::from_slice(&aents)? };
         let wy_max_ch = (mm + 63) / 64 + nslot;
         let has_mtp = self.mtp.is_some();
         let b = Bb {
-            h: z(mm * SD * 2)?, normed: z(mm * SD * 2)?, dn: z(mm * HC_DN * 4)?, act256: z(mm * HC_R * 2)?,
+            h: z(mm * SD * 2)?, normed: z(mm * SD * 2)?, rinv: z(mm * 16)?, dn: z(mm * HC_DN * 4)?, act256: z(mm * HC_R * 2)?,
             inj_a: z(mm * 16)?, inj_m: z(mm * 16)?, up: z(mm * SD * 4)?, mixed: z(mm * D * 2)?, mixed_h16: z(if self.use_h16 { mm * D * 2 } else { 16 })?,
             p_qkv: z(mm * SD * 2)?, z: z(mm * GDN_VDIM * 2)?, ba: z(mm * GDN_BA * 4)?, gact: z(mm * SD * 2)?,
             gout: z(mm * GDN_VDIM * 2)?, branch: z(mm * D * 2)?, sd_out: z(mm * D * 2)?,
@@ -638,8 +722,12 @@ impl Model {
             emb: z(mm * D * 2)?, keys: z(mm * SD * 4)?, vals: z(mm * D * 4)?,
             lmx: z(vcap * D * 2)?, logits: z(vcap * VOCAB * 4)?, amax: z(vcap * 4)?, margin: z(vcap * 4)?, meta: z(mm * 7 * 4 + 64)?,
             iqk: z(mm * 640 * 4)?, iq: z(mm * 512 * 2)?, qkeys: z(qsa_b * (maxpos / 4) * 2)?, sel: z(mm * 512 * 4)?, ncomp: z(mm * 4)?,
-            gbuf: z(NL * vcap * GDN_NV * 4)?, dbuf: z(NL * vcap * GDN_VDIM * 4)?, kbuf: z(NL * vcap * 2048 * 4)?,
-            curb: z(NL * vcap * SD * 2)?, gbuf_p: z(mm * GDN_NV * 4)?, kbuf_p: z(mm * 2048 * 4)?,
+            gbuf: z(nvl * vcap * GDN_NV * 4)?, dbuf: z(nvl * vcap * GDN_VDIM * 4)?, kbuf: z(nvl * vcap * 2048 * 4)?,
+            gbuf2: z(if env_bool("FERRITE_GDN_LAZY", true) { nvl * vcap * GDN_NV * 4 } else { 16 })?,
+            dbuf2: z(if env_bool("FERRITE_GDN_LAZY", true) { nvl * vcap * GDN_VDIM * 4 } else { 16 })?,
+            kbuf2: z(if env_bool("FERRITE_GDN_LAZY", true) { nvl * vcap * 2048 * 4 } else { 16 })?,
+            pend_gdn: z(nslot * 8 + 64)?,
+            curb: z(nvl * vcap * SD * 2)?, gbuf_p: z(mm * GDN_NV * 4)?, kbuf_p: z(mm * 2048 * 4)?,
             nrb: z(mm * SD * 2)?, cseg: z(vcap * 12 + 64)?, skp: z(skp_bytes)?,
             mhs: z(if has_mtp { mm * SD * 2 } else { 16 })?, men: z(if has_mtp { mm * D * 2 } else { 16 })?,
             meo: z(if has_mtp { mm * D * 4 } else { 16 })?, mhn: z(if has_mtp { mm * SD * 2 } else { 16 })?,
@@ -649,8 +737,11 @@ impl Model {
             aml: if attn_tc { z(32.min(mm) * 2 * 16 * 16 * 2 * 4)? } else { z(16)? },
             gq: z(mm * 2048 * 4)?, gbeta: z(mm * GDN_NV * 4)?, gy: z(mm * GDN_VDIM * 2)?,
             gdn_ents, n_gdn,
+            attn_ents, n_attn, tree_meta: z(512)?,
             tk_tmp_i: z(vcap * 64 * 64 * 4)?, tk_tmp_v: z(vcap * 64 * 64 * 4)?,
-            tk_out_i: z(vcap * 64 * 4)?, tk_out_v: z(vcap * 64 * 4)?,
+            tk_out_i: z(vcap * 64 * 4)?, tk_out_v: z(vcap * 64 * 4)?, tkp: z((vcap * 64 * 8).max(H2_MAXNL * H2_K * 8))?,
+            tk_hist: z(vcap * 256 * 4)?, tk_cnt: z(vcap * 4)?, tk_cv: z(vcap * 1024 * 4)?, tk_ci: z(vcap * 1024 * 4)?,
+            h2_w: z(H2_MAXNL * H2_K * D)?, h2_s: z(H2_MAXNL * H2_K * (D / 32))?, h2_y: z(H2_MAXNL * H2_MAXNL * H2_K * 4)?,
             wy_w: z(wy_max_ch * GDN_NV * 64 * 128 * 2)?,
             wy_u: z(wy_max_ch * GDN_NV * 64 * 128 * 2)?,
             wy_a: z(wy_max_ch * GDN_NV * 64 * 64 * 2)?,
@@ -668,7 +759,6 @@ impl Model {
                 let _ = self.s.set_l2_window(b.h.ptr, pin_sz, 1.0);
             }
         }
-        let qsa = env_bool("FERRITE_QSA", true);
         let tails = z(nslot * 9 * SD * 2)?;
         let snap_tails = z(nslot * 9 * SD * 2)?;
         let mls = if self.mtp.is_some() {
@@ -692,10 +782,16 @@ impl Model {
             Some(t)
         } else { None };
         self.bat = Some(Batch {
-            _m: m, k, mmax, vcap, qsa_b, nslot, maxpos, ls, tails, hist: vec![[EOS, EOS]; nslot], b,
+            _m: m, _mx: mx, k, mmax, vcap, qsa_b, nslot, maxpos, ls, tails, hist: vec![[EOS, EOS]; nslot], b,
             h_meta: Pinned::new(mm * 7 * 4 + 64)?,
             h_pids: Pinned::new(mm * 16 * 4 + 64)?,
             h_cseg: Pinned::new(vcap * 12 + 64)?,
+            h_pend_gdn: Pinned::new(nslot * 8 + 64)?,
+            pend_gdn: vec![(0, 0); nslot],
+            gbuf_cur: 0,
+            pend_gdn_buf: 0,
+            lazy_gdn: env_bool("FERRITE_GDN_LAZY", true),
+            h_tree_meta: Pinned::new(512)?,
             h_amax: Pinned::new(vcap * 4 + 64)?,
             h_margin: Pinned::new(vcap * 4 + 64)?,
             last_nl: std::cell::Cell::new(0),
@@ -704,37 +800,83 @@ impl Model {
             head_fallbacks: std::cell::Cell::new(0),
             h_tk_i: Pinned::new(vcap * 64 * 4 + 64)?,
             h_tk_v: Pinned::new(vcap * 64 * 4 + 64)?,
+            h_tkp: Pinned::new((vcap * 64 * 8).max(H2_MAXNL * H2_K * 8) + 64)?,
+            h_h2y: Pinned::new(H2_MAXNL * H2_MAXNL * H2_K * 4 + 64)?,
+            head2: env_bool("FERRITE_HEAD2", true),
+            h2_maxnl: env_usize("FERRITE_HEAD2_MAXNL", 16).min(H2_MAXNL),
+            h2_margin_g: std::env::var("FERRITE_HEAD2_MARGIN_G").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0),
+            h2_margin_s: std::env::var("FERRITE_HEAD2_MARGIN_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2.7),
+            h2_rows: std::cell::Cell::new(0), h2_top: Default::default(), h2_stats: std::cell::Cell::new((0, 0, 0)),
+            want_tk: std::cell::Cell::new(false), tk_rows: std::cell::Cell::new(0),
             h_wy_meta: Pinned::new((wy_max_ch * 7 + nslot * 3 + 32) * 4)?,
             long_rows: 0, qsa, attn_tc,
             hc_perm: env_bool("FERRITE_HC_UPPERM", true),
             gdn_scan_min: if env_bool("FERRITE_GDN_SCAN", true) { env_usize("FERRITE_GDN_SCAN_MIN", 1) } else { usize::MAX },
             gdn_wy_min: if env_bool("FERRITE_GDN_WY", true) { env_usize("FERRITE_GDN_WY_MIN", 128) } else { usize::MAX },
+            st_bytes,
             prof: std::env::var("FERRITE_PROF").ok().map(|_| std::cell::RefCell::new((Instant::now(), vec![], 0))),
             last_seg: vec![], last_toks: vec![], pre_hist: vec![], last_verify: false,
             snap_tails, snap_hist: vec![[EOS, EOS]; nslot], mls, tc,
             ent: z((MOE_NE + mm * MOE_TOPK / 32 + 1) * 12)?, nexp: z(16)?, prs: z(mm * MOE_TOPK * 4)?,
             graphs: if use_graph { Some(Default::default()) } else { None },
+            tgraphs: if use_graph { Some(Default::default()) } else { None },
             mgraphs: if use_graph { Some(Default::default()) } else { None },
             graph_max: env_usize("FERRITE_GRAPH_MAX", 64),
+            loop_save: if !self.loop_marks.is_empty() { Some(z(mm * SD * 2)?) } else { None },
         });
         let spec_env = std::env::var("FERRITE_SPEC").unwrap_or_else(|_| {
             if std::path::Path::new(&crate::dflash::default_dflash_dir()).exists() { "dflash2".into() } else { String::new() }
         });
         if spec_env == "dflash2" {
             let dir = std::env::var("FERRITE_DFLASH_DIR").unwrap_or_else(|_| crate::dflash::default_dflash_dir());
-            let bsz = env_usize("FERRITE_DF_BLOCK", 8).clamp(2, 12);
+            let bsz = env_usize("FERRITE_DF_BLOCK", 10).clamp(2, 12);
             let lm_bf16 = self._w.ptr("lm_head.weight");
             self.dflash = Some(crate::dflash::DFlash2::load(&dir, nslot, maxpos, mmax, bsz, lm_bf16, &self.s)?);
         }
         Ok(())
     }
 
+    fn flush_pend_gdn(&mut self, keep_slots: Option<&[bool]>) -> R<()> {
+        let mut cseg: Vec<i32> = Vec::new();
+        let pend_buf;
+        {
+            let bt = self.bat.as_mut().ok_or("batch not enabled")?;
+            pend_buf = bt.pend_gdn_buf;
+            for sl in 0..bt.nslot {
+                let (r0, n) = bt.pend_gdn[sl];
+                if n > 0 && keep_slots.map(|k| !k[sl]).unwrap_or(true) {
+                    cseg.extend_from_slice(&[r0, n, sl as i32]);
+                    bt.pend_gdn[sl] = (0, 0);
+                }
+            }
+        }
+        if cseg.is_empty() { return Ok(()); }
+        let bt = self.bat.as_ref().unwrap();
+        let b = &bt.b;
+        if b.n_gdn == 0 { return Ok(()); }
+        unsafe {
+            std::ptr::copy_nonoverlapping(cseg.as_ptr() as *const u8, bt.h_cseg.ptr, cseg.len() * 4);
+            cuda::htod_async(b.cseg.ptr, bt.h_cseg.ptr, cseg.len() * 4, &self.s)?;
+        }
+        let ns = (cseg.len() / 3) as u32;
+        let (cs, mmx_i, ents_p, ng_i) = (b.cseg.ptr, bt.vcap as i32, b.gdn_ents.ptr, b.n_gdn as i32);
+        let (gb_p, db_p, kb_p) = if pend_buf == 0 {
+            (b.gbuf.ptr, b.dbuf.ptr, b.kbuf.ptr)
+        } else {
+            (b.gbuf2.ptr, b.dbuf2.ptr, b.kbuf2.ptr)
+        };
+        launch2(&bt.k.gcommit_all, (GDN_NV as u32, 4 * (b.n_gdn as u32) * ns), 128, 0, &self.s, &mut args![ents_p, ng_i, gb_p, db_p, kb_p, mmx_i, cs])?;
+        Ok(())
+    }
+
     pub fn reset_slot(&mut self, slot: usize) -> R<()> {
         self.s.sync()?;
         let bt = self.bat.as_mut().ok_or("batch not enabled")?;
+        bt.pend_gdn[slot] = (0, 0);
+        let stb = bt.st_bytes;
         for l in &bt.ls {
             if let Some(c) = &l.conv { c.zero_range(slot * 3 * SD * 2, 3 * SD * 2)?; }
-            if let Some(s) = &l.st { s.zero_range(slot * GDN_NV * 128 * 128 * 4, GDN_NV * 128 * 128 * 4)?; }
+            if let Some(s) = &l.st { s.zero_range(slot * GDN_NV * 128 * 128 * stb, GDN_NV * 128 * 128 * stb)?; }
         }
         bt.tails.zero_range(slot * 9 * SD * 2, 9 * SD * 2)?;
         bt.hist[slot] = [EOS, EOS];
@@ -743,18 +885,20 @@ impl Model {
     }
 
     pub fn snapshot_slot(&mut self, slot: usize, save: bool) -> R<()> {
+        if save { self.flush_pend_gdn(None)?; }
         let bt = self.bat.as_mut().ok_or("batch not enabled")?;
+        if !save { bt.pend_gdn[slot] = (0, 0); }
         let cp = |live: &DBuf, snap: &DBuf, off: usize, n: usize| -> R<()> {
             let (src, dst) = if save { (live.ptr, snap.ptr) } else { (snap.ptr, live.ptr) };
             Ok(cuda::copy_d2d(dst + off as u64, src + off as u64, n, &self.s)?)
         };
+        let stb = bt.st_bytes;
         for l in &bt.ls {
             if let (Some(c), Some(sc)) = (&l.conv, &l.snap_conv) { cp(c, sc, slot * 3 * SD * 2, 3 * SD * 2)?; }
-            if let (Some(st), Some(ss)) = (&l.st, &l.snap_st) { cp(st, ss, slot * GDN_NV * 128 * 128 * 4, GDN_NV * 128 * 128 * 4)?; }
+            if let (Some(st), Some(ss)) = (&l.st, &l.snap_st) { cp(st, ss, slot * GDN_NV * 128 * 128 * stb, GDN_NV * 128 * 128 * stb)?; }
         }
         cp(&bt.tails, &bt.snap_tails, slot * 9 * SD * 2, 9 * SD * 2)?;
         if save { bt.snap_hist[slot] = bt.hist[slot]; } else { bt.hist[slot] = bt.snap_hist[slot]; }
-        self.s.sync()?;
         Ok(())
     }
 
@@ -881,9 +1025,21 @@ impl Model {
         Ok(())
     }
 
-    fn hc_read_b(&self, hc: &Hc, inj: u64, m: usize, skip_norm: bool, skip_inject: bool) -> R<()> {
+    fn hc_read_b(&self, hc: &Hc, inj: u64, m: usize, skip_norm: bool, skip_inject: bool, rinv: bool) -> R<()> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b; let mm = m as u32;
         let (h, nw, nr) = (b.h.ptr, hc.norm, b.normed.ptr);
+        if rinv {
+            // FERRITE_MEMX bit 1: normed was not stored by the write-back; both HC GEMMs rebuild it from h, rinv and the norm weights
+            let (tc, x) = (bt.tc.as_ref().unwrap(), hc.mx.as_ref().unwrap());
+            let rv = b.rinv.ptr;
+            tc.hc_down_h(x.0.ptr, x.1.ptr, h, rv, nw, b.dn.ptr, HC_DN, m, &self.s)?;
+            self.mark("hcr_down")?;
+            let (dn, a256) = (b.dn.ptr, b.act256.ptr);
+            let injp: u64 = if hc.inject != 0 && !skip_inject { return Err("memx: inject must come from the write-back".into()) } else { 0 };
+            launch(&bt.k.hc_act, mm, HC_R as u32, 0, &self.s, &mut args![dn, a256, injp])?;
+            self.mark("hcr_act")?;
+            return tc.upmix_h(x.2.ptr, x.3.ptr, a256, m, h, rv, nw, b.mixed.ptr, &self.s);
+        }
         if !skip_norm {
             launch2(&bt.k.hc_norm, (4, mm), 1024, 0, &self.s, &mut args![h, nw, nr])?;
             self.mark("hcr_norm")?;
@@ -928,16 +1084,21 @@ impl Model {
         launch2(&bt.k.hc_mix, ((D / 256) as u32, mm), 256, 0, &self.s, &mut args![up, nr, mxd])
     }
 
-    fn wb_moe_b(&self, m: usize, bf: bool) -> R<()> {
+    fn wb_moe_b(&self, m: usize, bf: bool, moe_acc: bool) -> R<()> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
-        let (h, nul, sl, wt, ns, inj, sd_bf) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, MOE_NSLOTS as i32, b.inj_m.ptr, b.sd_out.ptr);
-        let sbp: u64 = if bf { bt.tc.as_ref().map(|t| t.dn_bf).unwrap_or(0) } else { 0 };
+        let (h, nul, sl, wt, ns, inj, sd_bf) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, if moe_acc { -1i32 } else { MOE_NSLOTS as i32 }, b.inj_m.ptr, b.sd_out.ptr);
+        let sbp: u64 = if bf && !moe_acc { bt.tc.as_ref().map(|t| t.dn_bf).unwrap_or(0) } else { 0 };
         launch2(&bt.k.hc_wb, ((D / 256) as u32, m as u32), 256, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, sd_bf])
     }
-    fn wb_moe_norm_b(&self, m: usize, bf: bool, next_nw: u64, next_inj_w: u64, next_inj_out: u64) -> R<bool> {
+    fn wb_moe_norm_b(&self, m: usize, bf: bool, moe_acc: bool, next_nw: u64, next_inj_w: u64, next_inj_out: u64, rinv: bool) -> R<bool> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
-        let (h, nul, sl, wt, ns, inj, sd_bf, nr) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, MOE_NSLOTS as i32, b.inj_m.ptr, b.sd_out.ptr, b.normed.ptr);
-        let sbp: u64 = if bf { bt.tc.as_ref().map(|t| t.dn_bf).unwrap_or(0) } else { 0 };
+        let (h, nul, sl, wt, ns, inj, sd_bf, nr) = (b.h.ptr, 0u64, b.dn_out.ptr, b.wts.ptr, if moe_acc { -1i32 } else { MOE_NSLOTS as i32 }, b.inj_m.ptr, b.sd_out.ptr, b.normed.ptr);
+        let sbp: u64 = if bf && !moe_acc { bt.tc.as_ref().map(|t| t.dn_bf).unwrap_or(0) } else { 0 };
+        if rinv {
+            let rv = b.rinv.ptr;
+            launch(&bt.k.hc_wb_rinv_v4, m as u32, 256, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, sd_bf, next_nw, rv, next_inj_w, next_inj_out])?;
+            return Ok(next_inj_w != 0);
+        }
         if m < 64 {
             launch2(&bt.k.hc_wb_norm_s4, (4, m as u32), 512, 0, &self.s, &mut args![h, nul, sl, wt, ns, inj, sbp, sd_bf, next_nw, nr])?;
             Ok(false)
@@ -946,9 +1107,83 @@ impl Model {
             Ok(next_inj_w != 0)
         }
     }
-    fn wb_branch_norm_b(&self, m: usize, inj: u64, next_nw: u64, next_inj_w: u64, next_inj_out: u64) -> R<bool> {
+    /// L2-Resident HC Strip Execution (2026-12-12): runs wb -> hcr_down -> hc_act -> upmix_h in 1024-row strips (16 MiB of h!)
+    /// so h stays 100% resident in GB10's 24 MiB L2 cache instead of streaming 64 MiB x 3 to/from DRAM!
+    #[allow(clippy::too_many_arguments)]
+    fn wb_hc_read_stripped(&self, is_moe: bool, moe_acc: bool, prev_inj: u64, hc: &Hc, next_inj_out: u64, m: usize, strip: usize) -> R<()> {
+        let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
+        let (tc, x) = (bt.tc.as_ref().unwrap(), hc.mx.as_ref().unwrap());
+        let sbp_base: u64 = if is_moe && !moe_acc { tc.dn_bf } else { 0 };
+        let ns: i32 = if !is_moe { 0 } else if moe_acc { -1 } else { MOE_NSLOTS as i32 };
+        let (nw, inj_w) = (hc.norm, hc.inject);
+        for r0 in (0..m).step_by(strip) {
+            let ms = (m - r0).min(strip);
+            let h_p = b.h.ptr + (r0 * SD * 2) as u64;
+            let rv_p = b.rinv.ptr + (r0 * 16) as u64;
+            let dn_p = b.dn.ptr + (r0 * HC_DN * 4) as u64;
+            let a256_p = b.act256.ptr + (r0 * HC_R * 2) as u64;
+            let mix_p = b.mixed.ptr + (r0 * D * 2) as u64;
+            let pinj_p = prev_inj + (r0 * 16) as u64;
+            let ninj_p = if next_inj_out != 0 { next_inj_out + (r0 * 16) as u64 } else { 0u64 };
+            if is_moe {
+                let sl_p = b.dn_out.ptr + if moe_acc { (r0 * D * 4) as u64 } else { (r0 * MOE_NSLOTS * D * 4) as u64 };
+                let wt_p = b.wts.ptr + (r0 * MOE_NSLOTS * 4) as u64;
+                let sb_p = if sbp_base != 0 { sbp_base + (r0 * MOE_TOPK * D * 2) as u64 } else { 0u64 };
+                let sd_p = b.sd_out.ptr + (r0 * D * 2) as u64;
+                let nul = 0u64;
+                launch(&bt.k.hc_wb_rinv_v4, ms as u32, 256, 0, &self.s, &mut args![h_p, nul, sl_p, wt_p, ns, pinj_p, sb_p, sd_p, nw, rv_p, inj_w, ninj_p])?;
+            } else {
+                let br_p = b.branch.ptr + (r0 * D * 2) as u64;
+                let (nul, z0) = (0u64, 0i32);
+                launch(&bt.k.hc_wb_rinv_v4, ms as u32, 256, 0, &self.s, &mut args![h_p, br_p, nul, nul, z0, pinj_p, nul, nul, nw, rv_p, inj_w, ninj_p])?;
+            }
+            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, &self.s)?;
+            let xs_p = a256_p + (ms * HC_R) as u64;
+            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, &self.s, &mut args![dn_p, a256_p, xs_p])?;
+            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, &self.s)?;
+        }
+        Ok(())
+    }
+    /// Fused mix_out + HC writeback + L2-resident HC read (eliminates branch DRAM round-trip + 40 wb_branch launches!)
+    #[allow(clippy::too_many_arguments)]
+    fn mix_wb_hc_read_stripped(&self, mo: &Lin, x_ptr: u64, k_dim: usize, prev_inj: u64, hc: &Hc, next_inj_out: u64, m: usize, strip: usize) -> R<()> {
+        let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
+        let (tc, x) = (bt.tc.as_ref().unwrap(), hc.mx.as_ref().unwrap());
+        let (nw, inj_w) = (hc.norm, hc.inject);
+        let (xq_all, xs_all) = tc.gx.pack_mx8(x_ptr, k_dim, k_dim, m, 0, &self.s)?;
+        let fused_strip = env_bool("FERRITE_MIX_WB_STRIP", false);
+        if !fused_strip {
+            tc.gx.dense_mix_wb(mo.w, mo.sc, mo.ws2, xq_all, xs_all, k_dim, m, b.h.ptr, prev_inj, nw, inj_w, b.rinv.ptr, next_inj_out, &self.s)?;
+        }
+        for r0 in (0..m).step_by(strip) {
+            let ms = (m - r0).min(strip);
+            let h_p = b.h.ptr + (r0 * SD * 2) as u64;
+            let rv_p = b.rinv.ptr + (r0 * 16) as u64;
+            let dn_p = b.dn.ptr + (r0 * HC_DN * 4) as u64;
+            let a256_p = b.act256.ptr + (r0 * HC_R * 2) as u64;
+            let mix_p = b.mixed.ptr + (r0 * D * 2) as u64;
+            if fused_strip {
+                let xq_p = xq_all + (r0 * k_dim) as u64;
+                let xs_p = xs_all + (r0 * (k_dim / 32)) as u64;
+                let pinj_p = prev_inj + (r0 * 16) as u64;
+                let ninj_p = next_inj_out + (r0 * 16) as u64;
+                tc.gx.dense_mix_wb(mo.w, mo.sc, mo.ws2, xq_p, xs_p, k_dim, ms, h_p, pinj_p, nw, inj_w, rv_p, ninj_p, &self.s)?;
+            }
+            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, &self.s)?;
+            let xs_p = a256_p + (ms * HC_R) as u64;
+            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, &self.s, &mut args![dn_p, a256_p, xs_p])?;
+            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, &self.s)?;
+        }
+        Ok(())
+    }
+    fn wb_branch_norm_b(&self, m: usize, inj: u64, next_nw: u64, next_inj_w: u64, next_inj_out: u64, rinv: bool) -> R<bool> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
         let (h, br, nul, z0, nr) = (b.h.ptr, b.branch.ptr, 0u64, 0i32, b.normed.ptr);
+        if rinv {
+            let rv = b.rinv.ptr;
+            launch(&bt.k.hc_wb_rinv_v4, m as u32, 256, 0, &self.s, &mut args![h, br, nul, nul, z0, inj, nul, nul, next_nw, rv, next_inj_w, next_inj_out])?;
+            return Ok(next_inj_w != 0);
+        }
         if m < 64 {
             launch2(&bt.k.hc_wb_norm_s4, (4, m as u32), 512, 0, &self.s, &mut args![h, br, nul, nul, z0, inj, nul, nul, next_nw, nr])?;
             Ok(false)
@@ -962,7 +1197,12 @@ impl Model {
     fn attn_rows(&self, qo: u64, kcp: u64, vcp: u64, qg: u64, pp: u64, ps: u64, maxpos: i32, gt: u64, selp: u64, ncp: u64, mm: u32) -> R<()> {
         let bt = self.bat.as_ref().unwrap(); let (kb, s) = (&bt.k, &self.s);
         if bt.attn_tc {
-            if mm >= 32 {
+            let abl = attn_abl();
+            if mm >= 32 && abl != 0 {
+                launch2(&kb.attn_tc_direct_abl, (2, mm), 128, 0, s, &mut args![qo, kcp, vcp, qg, pp, ps, maxpos, selp, ncp, gt, abl])?;
+            } else if mm >= 64 && attnx() & 1 != 0 {
+                launch2(&kb.attn_tc_direct_x2, (2, mm), 128, ATTN_X2_SMEM, s, &mut args![qo, kcp, vcp, qg, pp, ps, maxpos, selp, ncp, gt])?;
+            } else if mm >= 32 {
                 launch2(&kb.attn_tc_direct, (2, mm), 128, 0, s, &mut args![qo, kcp, vcp, qg, pp, ps, maxpos, selp, ncp, gt])?;
             } else {
                 let (pa, ml) = (bt.b.apart.ptr, bt.b.aml.ptr);
@@ -1023,8 +1263,53 @@ impl Model {
                 else { Self::ple_row(&self.ple, &self.view, &mut bt.hist[r.slot], r.tok, &mut emb[i * D..(i + 1) * D]); }
             }
         }
+        let max_seg_len = (0..nseg).map(|i| (seg[3 * i + 1] - seg[3 * i]) as usize).max().unwrap_or(0);
+        let use_wy = max_seg_len >= self.bat.as_ref().unwrap().gdn_wy_min;
+        let can_lazy_gdn = {
+            let bt = self.bat.as_ref().unwrap();
+            bt.lazy_gdn && !use_wy && m >= bt.gdn_scan_min && env_bool("FERRITE_GDN_K4", true)
+        };
+        let mut use_lazy_gdn = false;
+        if !can_lazy_gdn {
+            self.flush_pend_gdn(None)?;
+        } else if self.bat.as_ref().unwrap().pend_gdn.iter().any(|x| x.1 > 0) {
+            let nslot = self.bat.as_ref().unwrap().nslot;
+            let mut in_seg = vec![false; nslot];
+            for i in 0..nseg { in_seg[seg[3 * i + 2] as usize] = true; }
+            self.flush_pend_gdn(Some(&in_seg))?;
+            let bt = self.bat.as_mut().unwrap();
+            if bt.pend_gdn.iter().any(|x| x.1 > 0) {
+                let mut pm = Vec::with_capacity(nslot * 2);
+                for sl in 0..nslot {
+                    let (r0, n) = bt.pend_gdn[sl];
+                    pm.push(r0); pm.push(n);
+                    if in_seg[sl] { bt.pend_gdn[sl] = (0, 0); }
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pm.as_ptr() as *const u8, bt.h_pend_gdn.ptr, pm.len() * 4);
+                    cuda::htod_async(bt.b.pend_gdn.ptr, bt.h_pend_gdn.ptr, pm.len() * 4, &self.s)?;
+                }
+                use_lazy_gdn = true;
+            }
+        }
+        {
+            let bt = self.bat.as_mut().unwrap();
+            bt.gbuf_cur = if use_lazy_gdn { bt.pend_gdn_buf ^ 1 } else { 0 };
+        }
         let bt = self.bat.as_ref().unwrap();
         let b = &bt.b;
+        let cur_gbuf = bt.gbuf_cur;
+        let pend_gbuf = bt.pend_gdn_buf;
+        let (gbuf_base, dbuf_base, kbuf_base) = if cur_gbuf == 0 {
+            (b.gbuf.ptr, b.dbuf.ptr, b.kbuf.ptr)
+        } else {
+            (b.gbuf2.ptr, b.dbuf2.ptr, b.kbuf2.ptr)
+        };
+        let (pgbuf_base, pdbuf_base, pkbuf_base) = if pend_gbuf == 0 {
+            (b.gbuf.ptr, b.dbuf.ptr, b.kbuf.ptr)
+        } else {
+            (b.gbuf2.ptr, b.dbuf2.ptr, b.kbuf2.ptr)
+        };
         unsafe {
             std::ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, bt.h_meta.ptr, meta.len() * 4);
             cuda::htod_async(b.meta.ptr, bt.h_meta.ptr, meta.len() * 4, &self.s)?;
@@ -1040,12 +1325,17 @@ impl Model {
         let (p_ids, p_pos, p_slot, p_lr, p_seg) = (
             mp, mp + 4 * m as u64, mp + 8 * m as u64, mp + 12 * m as u64, mp + 12 * m as u64 + 4 * lrows.len() as u64
         );
-        let max_seg_len = (0..nseg).map(|i| (seg[3 * i + 1] - seg[3 * i]) as usize).max().unwrap_or(0);
-        let use_wy = max_seg_len >= bt.gdn_wy_min;
         let mut wy_nch = 0usize;
         let mut p_wy_ch = 0u64;
         let mut p_wy_sc = 0u64;
         let wy_wave = env_usize("FERRITE_WY_WAVE", 6).max(1);
+        // FERRITE_GDN_FAST bit mask (prefill only): 1 parallel logf, 2 vector glue in prep, 4 interleaved mma in prep, 8 recur glue, 16 gdn_pre fused into prep, 32 interleaved inversion chains, 64 4-wide conv,
+        // 128 recurrence of wave w overlapped with prep of wave w+1 (two alternating wave buffer sets)
+        let gfast = if verify { 0 } else { gdn_fast() };
+        // FERRITE_MEMX bit mask (prefill only; kernels at the end of fwdb.cu / gemmx.cu / tcg.cu): 1 normed is never stored
+        let mx_ = if verify { 0 } else { memx() };
+        let rinv_ok = mx_ & 1 != 0 && self.bat.as_ref().unwrap().hc_perm && self.bat.as_ref().unwrap().tc.as_ref().map(|t| t.hc_rinv_ok(m)).unwrap_or(false);
+        let wy_f = gfast & 63;
         let mut wy_waves: Vec<(usize, usize, u64)> = Vec::new();
         if use_wy {
             let mut chs: Vec<i32> = Vec::new();
@@ -1056,7 +1346,7 @@ impl Model {
                 let mut cur = r0;
                 while cur < r1 {
                     let cn = (r1 - cur).min(64);
-                    chs.extend_from_slice(&[cur, cn, sl, 0]);
+                    chs.extend_from_slice(&[cur, cn, sl, wy_f as i32]);
                     cur += cn;
                 }
                 let ce = (chs.len() / 4) as i32;
@@ -1095,7 +1385,17 @@ impl Model {
         let nl = lrows.len();
         if verify && m > bt.vcap { return Err(format!("verify pass of {m} rows > vcap {}", bt.vcap).into()); }
         if nl > bt.vcap { return Err(format!("logits requested for {nl} rows > vcap {}", bt.vcap).into()); }
-        let gkey = (m, nl, nseg, any_long, verify);
+        // FP4 lm_head for the screen: the drafter's copy (same requant) or the model's own.
+        let h4 = match (&self.lm_head_fp4, &self.dflash) {
+            (Some(l), _) => Some((l.fmt, l.w, l.sc, l.ws2)),
+            (None, Some(df)) => df.head_fp4(),
+            _ => None,
+        };
+        let head2 = bt.head2 && h4.is_some() && nl > 0 && nl <= bt.h2_maxnl && self.lm_head.fmt == crate::tc::MX8
+            && bt.tc.as_ref().map(|t| nl <= t.small_m_max()).unwrap_or(false);
+        let want_tk = !head2 && bt.want_tk.get() && nl > 0 && self.lm_head_fp4.is_none();
+        let seg_le8 = (0..nseg).all(|i| seg[3 * i + 1] - seg[3 * i] <= 8);
+        let gkey = (m, nl, nseg | ((want_tk as usize) << 16) | ((head2 as usize) << 17) | ((seg_le8 as usize) << 18) | ((cur_gbuf & 1) << 19) | ((use_lazy_gdn as usize) << 20), any_long, verify);
         let (mut capturing, mut replayed) = (false, false);
         if let Some(gs) = &bt.graphs {
             if m <= bt.graph_max && !use_wy {
@@ -1111,29 +1411,64 @@ impl Model {
             }
             self.mark("embed")?;
             let mut pending = false;
-            for li in 0..self.layers.len() {
-                let l = &self.layers[li]; let lsl = &bt.ls[li];
+            let mut pending_acc = false;
+            let hc_strip = env_usize("FERRITE_HC_STRIP", 1024);
+            for vi in 0..self.vl.len() {
+                let wl = self.vl[vi];
+                let l = &self.layers[wl]; let lsl = &bt.ls[vi];
+                // Looped core with a damped update: materialize h at the pass boundaries and blend the extra pass in.
+                if !self.loop_marks.is_empty() {
+                    let (starts, ends) = (self.loop_marks.iter().any(|x| x.0 == vi), self.loop_marks.iter().find(|x| x.1 == vi).map(|x| x.2));
+                    if (starts || ends.is_some()) && pending { self.wb_moe_b(m, true, pending_acc)?; pending = false; pending_acc = false; }
+                    if let Some(al) = ends {
+                        let hp = b.h.ptr;
+                        let svp = bt.loop_save.as_ref().ok_or("loop save buffer missing")?.ptr;
+                        launch2(&kb.lerp, ((SD / 256) as u32, mm), 256, 0, s, &mut args![hp, svp, al])?;
+                    }
+                    if starts {
+                        let svp = bt.loop_save.as_ref().ok_or("loop save buffer missing")?.ptr;
+                        cuda::copy_d2d(svp, b.h.ptr, m * SD * 2, s)?;
+                    }
+                }
+                let li = vi;
                 let mut skip_ahc_norm = false;
-                if li == 1 {
-                    if pending { self.wb_moe_b(m, true)?; pending = false; }
+                if wl == 1 {
+                    if pending { self.wb_moe_b(m, true, pending_acc)?; pending = false; pending_acc = false; }
                     self.gmulti(crate::tc::BF16, &[(self.ple.key, 0, 1.0, SD, b.keys.ptr, SD), (self.ple.val, 0, 1.0, D, b.vals.ptr, D)], b.emb.ptr, D, D, m)?;
                     let (k, v, nk, nq, nc, cw, tl, nrb) = (b.keys.ptr, b.vals.ptr, self.ple.nk, self.ple.nq, self.ple.nc, self.ple.cw, bt.tails.ptr, b.nrb.ptr);
+                    if hcx() & 2 != 0 && !verify && nseg == 1 && m >= 64 {
+                        // FERRITE_HCX bit 2: rows in parallel (kernels/hcx.cu); inj_a is free here and holds the per-row gate
+                        let (sgb, tl_slot, mi) = (b.inj_a.ptr, tl + (seg[2] as u64) * (9 * SD * 2) as u64, m as i32);
+                        launch2(&kb.ple_nr_x, (4, mm), 1024, 0, s, &mut args![h, k, v, nk, nq, nc, nrb, sgb])?;
+                        launch2(&kb.ple_conv_x, ((SD / 256) as u32, mm), 256, 0, s, &mut args![h, v, cw, tl_slot, nrb, sgb])?;
+                        launch(&kb.ple_tail_x, (SD / 256) as u32, 256, 0, s, &mut args![tl_slot, nrb, mi])?;
+                    } else {
                     launch2(&kb.ple, (4, ns), 1024, (9 * D * 2) as u32, s, &mut args![h, k, v, nk, nq, nc, cw, tl, p_seg, nrb, vf])?;
+                    }
                     self.mark("ple")?;
                 }
-                let mut skip_ahc_inj = false;
-                if pending {
-                    skip_ahc_inj = self.wb_moe_norm_b(m, true, l.ahc.norm, l.ahc.inject, b.inj_a.ptr)?;
-                    skip_ahc_norm = true;
+                let ahc_rinv = pending && rinv_ok && l.ahc.mx.is_some();
+                if ahc_rinv && hc_strip > 0 && m > hc_strip {
+                    self.wb_hc_read_stripped(true, pending_acc, b.inj_m.ptr, &l.ahc, b.inj_a.ptr, m, hc_strip)?;
+                    self.mark("hc_strip")?;
+                } else {
+                    let mut skip_ahc_inj = false;
+                    if pending {
+                        skip_ahc_inj = self.wb_moe_norm_b(m, true, pending_acc, l.ahc.norm, l.ahc.inject, b.inj_a.ptr, ahc_rinv)?;
+                        skip_ahc_norm = true;
+                    }
+                    self.mark("wb")?;
+                    self.hc_read_b(&l.ahc, b.inj_a.ptr, m, skip_ahc_norm, skip_ahc_inj, ahc_rinv)?;
+                    self.mark("hc_read")?;
                 }
-                self.mark("wb")?;
-                self.hc_read_b(&l.ahc, b.inj_a.ptr, m, skip_ahc_norm, skip_ahc_inj)?;
                 if let Some(df) = &self.dflash {
                     cuda::set_pdl_paused(true);
-                    df.record_tap(li, b.mixed.ptr, m, s)?;
+                    df.record_tap(wl, b.mixed.ptr, m, s)?;
                     cuda::set_pdl_paused(false);
                 }
-                self.mark("hc_read")?;
+                let mhc_rinv = rinv_ok && l.mhc.mx.is_some();
+                let mhc_mix_wb = mhc_rinv && hc_strip > 0 && m > hc_strip && env_bool("FERRITE_MIX_WB", true) && bt.tc.as_ref().map(|t| t.gx.on(crate::tc::GX_MX8, m)).unwrap_or(false);
+                let mut mix_out_deferred: Option<(&Lin, u64, usize)> = None;
                 match &l.mix {
                     Mix::Gdn { qkv, z, b: wb, a: wa, conv, a_log, dt_bias, norm, out } => {
                         self.gmulti_mix(&[
@@ -1148,16 +1483,22 @@ impl Model {
                         let curb = if verify { b.curb.ptr + (li as u64) * vcap_u * (SD as u64) * 2 } else { 0u64 };
                         if max_seg_len >= 16 {
                             let nseg_i = nseg as i32;
-                            launch2(&kb.gdn_conv_par, ((SD / 256) as u32, mm), 256, 0, s, &mut args![pq, cs, cwp, ga, p_seg, nseg_i, curb, vf])?;
+                            if gfast & 64 != 0 {
+                                launch2(&kb.gdn_conv_par_f, ((SD / 1024) as u32, mm), 256, 0, s, &mut args![pq, cs, cwp, ga, p_seg, nseg_i, curb, vf])?;
+                            } else {
+                                launch2(&kb.gdn_conv_par, ((SD / 256) as u32, mm), 256, 0, s, &mut args![pq, cs, cwp, ga, p_seg, nseg_i, curb, vf])?;
+                            }
                         } else {
                             launch2(&kb.gdn_conv, ((SD / 256) as u32, ns), 256, 0, s, &mut args![pq, cs, cwp, ga, p_seg, curb, vf])?;
                         }
+                        let gsub = bt.prof.is_some() && std::env::var("FERRITE_GDN_SUBPROF").is_ok();
+                        if gsub { self.mark("g_conv")?; }
                         let (zp, bap, al, dtb, nw, st, go) = (b.z.ptr, b.ba.ptr, *a_log, *dt_bias, *norm, lsl.st.as_ref().unwrap().ptr, b.gout.ptr);
                         let (gb, db, kbp) = if verify {
                             (
-                                b.gbuf.ptr + li as u64 * vcap_u * (GDN_NV as u64) * 4,
-                                b.dbuf.ptr + li as u64 * vcap_u * (GDN_VDIM as u64) * 4,
-                                b.kbuf.ptr + li as u64 * vcap_u * 2048 * 4,
+                                gbuf_base + li as u64 * vcap_u * (GDN_NV as u64) * 4,
+                                dbuf_base + li as u64 * vcap_u * (GDN_VDIM as u64) * 4,
+                                kbuf_base + li as u64 * vcap_u * 2048 * 4,
                             )
                         } else {
                             (b.gbuf_p.ptr, 0u64, b.kbuf_p.ptr)
@@ -1165,22 +1506,76 @@ impl Model {
                         if use_wy {
                             let (gq, gbe, gy) = (b.gq.ptr, b.gbeta.ptr, b.gy.ptr);
                             let (ww, wu, wa_, wk, wq, wg) = (b.wy_w.ptr, b.wy_u.ptr, b.wy_a.ptr, b.wy_kdec.ptr, b.wy_qs.ptr, b.wy_gs.ptr);
-                            launch2(&kb.gpre, (4, mm), 128, 0, s, &mut args![ga, bap, al, dtb, gq, kbp, gb, gbe])?;
-                            if !wy_waves.is_empty() {
+                            let kprep = if wy_f != 0 { &kb.gwy_prep_f } else { &kb.gwy_prep };
+                            let krecur = if wy_f & 8 != 0 { &kb.gwy_recur_f } else { &kb.gwy_recur };
+                            // With the fused path, conv -> gdn_pre_gb_f -> prep under programmatic dependent launch let prep read
+                            // stale inputs on the all-chunks-in-one-launch path (logits changed; FERRITE_PDL=0 cured it). These two
+                            // launches are therefore plain stream-ordered launches: they start only after all earlier work is done.
+                            let plain_first = wy_f & 16 != 0;
+                            if plain_first {
+                                let mi = m as i32;
+                                cuda::set_pdl_paused(true);
+                                launch2(&kb.gpre_gb_f, (((m + 3) / 4) as u32, 1), 128, 0, s, &mut args![bap, al, dtb, gb, gbe, mi])?;
+                            } else {
+                                launch2(&kb.gpre, (4, mm), 128, 0, s, &mut args![ga, bap, al, dtb, gq, kbp, gb, gbe])?;
+                            }
+                            if gsub { self.mark("g_pre")?; }
+                            if gfast & 128 != 0 && wy_waves.len() >= 2 && 2 * wy_wave <= b.wy_max_ch {
+                                // buffer set (i & 1) holds wave i; prep(i+1) fills the other set while recur(i) reads this one
+                                let set = |i: usize| {
+                                    let o = ((i & 1) * wy_wave * GDN_NV) as u64;
+                                    (ww + o * 64 * 128 * 2, wu + o * 64 * 128 * 2, wa_ + o * 64 * 64 * 2, wk + o * 64 * 128 * 2, wq + o * 64 * 128 * 2, wg + o * 4)
+                                };
+                                let (c_off0, cn0, _) = wy_waves[0];
+                                let p_ch0 = p_wy_ch + (c_off0 * 16) as u64;
+                                let (w0, u0, a0, k0, q0, g0) = set(0);
+                                launch2(&kb.gwy_prep_f, (GDN_NV as u32, cn0 as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_ch0, w0, u0, a0, k0, q0, g0])?;
+                                cuda::set_pdl_paused(false);
+                                if gsub { self.mark("g_prep")?; }
+                                for i in 0..wy_waves.len() {
+                                    let (c_off, _cn_w, p_sc_w) = wy_waves[i];
+                                    let p_ch_r = p_wy_ch + (c_off * 16) as u64;
+                                    let (rw, ru, ra, rk, rq, rg) = set(i);
+                                    if i + 1 < wy_waves.len() {
+                                        let (c_off_n, cn_n, _) = wy_waves[i + 1];
+                                        let p_ch_p = p_wy_ch + (c_off_n * 16) as u64;
+                                        let (pw, pu, pa, pk, pq_, pg) = set(i + 1);
+                                        let nry = 2i32;
+                                        launch2(&kb.gwy_combo_f, (GDN_NV as u32, 2 + cn_n as u32), 128, 47104, s,
+                                            &mut args![ga, gq, kbp, gb, gbe, p_ch_p, pw, pu, pa, pk, pq_, pg, rw, ru, ra, rk, rq, rg, p_ch_r, p_sc_w, st, db, gy, vf, nry])?;
+                                    } else {
+                                        launch2(&kb.gwy_recur_f, (GDN_NV as u32, 2), 128, 45056, s, &mut args![rw, ru, ra, rk, rq, rg, p_ch_r, p_sc_w, st, db, gy, vf])?;
+                                    }
+                                }
+                                if gsub { self.mark("g_combo")?; }
+                            } else if !wy_waves.is_empty() {
                                 for &(c_off, cn_w, p_sc_w) in &wy_waves {
                                     let p_ch_w = p_wy_ch + (c_off * 16) as u64;
-                                    launch2(&kb.gwy_prep, (GDN_NV as u32, cn_w as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_ch_w, ww, wu, wa_, wk, wq, wg])?;
-                                    launch2(&kb.gwy_recur, (GDN_NV as u32, 2), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_ch_w, p_sc_w, st, db, gy, vf])?;
+                                    launch2(kprep, (GDN_NV as u32, cn_w as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_ch_w, ww, wu, wa_, wk, wq, wg])?;
+                                    cuda::set_pdl_paused(false);
+                                    if gsub { self.mark("g_prep")?; }
+                                    launch2(krecur, (GDN_NV as u32, 2), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_ch_w, p_sc_w, st, db, gy, vf])?;
+                                    if gsub { self.mark("g_recur")?; }
                                 }
                             } else {
-                                launch2(&kb.gwy_prep, (GDN_NV as u32, wy_nch as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_wy_ch, ww, wu, wa_, wk, wq, wg])?;
-                                launch2(&kb.gwy_recur, (GDN_NV as u32, 2 * ns), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_wy_ch, p_wy_sc, st, db, gy, vf])?;
+                                launch2(kprep, (GDN_NV as u32, wy_nch as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_wy_ch, ww, wu, wa_, wk, wq, wg])?;
+                                cuda::set_pdl_paused(false);
+                                launch2(krecur, (GDN_NV as u32, 2 * ns), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_wy_ch, p_wy_sc, st, db, gy, vf])?;
                             }
+                            if gsub { self.mark("g_wy")?; }
                             launch2(&kb.gpost, (8, mm), 128, 0, s, &mut args![gy, zp, nw, go])?;
                         } else if m >= bt.gdn_scan_min {
                             let (gq, gbe, gy) = (b.gq.ptr, b.gbeta.ptr, b.gy.ptr);
                             launch2(&kb.gpre, (4, mm), 128, 0, s, &mut args![ga, bap, al, dtb, gq, kbp, gb, gbe])?;
-                            if ns <= 2 {
+                            if use_lazy_gdn {
+                                let pgb = pgbuf_base + li as u64 * vcap_u * (GDN_NV as u64) * 4;
+                                let pdb = pdbuf_base + li as u64 * vcap_u * (GDN_VDIM as u64) * 4;
+                                let pkb = pkbuf_base + li as u64 * vcap_u * 2048 * 4;
+                                let pend_p = b.pend_gdn.ptr;
+                                launch2(&kb.gscan_lazy_k4, (GDN_NV as u32, 4 * ns), 128, 0, s, &mut args![ga, gq, kbp, gb, gbe, st, p_seg, db, gy, vf, pgb, pdb, pkb, pend_p])?;
+                            } else if env_bool("FERRITE_GDN_K4", true) {
+                                launch2(&kb.gscan_k4, (GDN_NV as u32, 4 * ns), 128, 0, s, &mut args![ga, gq, kbp, gb, gbe, st, p_seg, db, gy, vf])?;
+                            } else if ns <= 2 {
                                 launch2(&kb.gscan_w32, (GDN_NV as u32, 4 * ns), 32, 0, s, &mut args![ga, gq, kbp, gb, gbe, st, p_seg, db, gy, vf])?;
                             } else {
                                 launch2(&kb.gscan, (GDN_NV as u32, ns), 128, 0, s, &mut args![ga, gq, kbp, gb, gbe, st, p_seg, db, gy, vf])?;
@@ -1190,8 +1585,12 @@ impl Model {
                             launch2(&kb.gdn_head, (GDN_NV as u32, ns), 128, 128 * 128 * 4, s, &mut args![ga, zp, bap, al, dtb, nw, st, go, p_seg, gb, db, kbp, vf])?;
                         }
                         self.mark("gdn_core")?;
-                        self.glin(out, b.gout.ptr, GDN_VDIM, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
-                        self.mark("mix_out")?;
+                        if mhc_mix_wb && out.fmt == crate::tc::MX8 && out.n == D && out.k % 128 == 0 {
+                            mix_out_deferred = Some((out, b.gout.ptr, GDN_VDIM));
+                        } else {
+                            self.glin(out, b.gout.ptr, GDN_VDIM, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
+                            self.mark("mix_out")?;
+                        }
                     }
                     Mix::Attn { q, k, v, qn, kn, o, idx, iqn, ikn } => {
                         if bt.qsa {
@@ -1239,8 +1638,10 @@ impl Model {
                                     }
                                 } else if nseg == 1 && m <= 16 {
                                     let (m_i, ro0) = (m as i32, 0i32);
+                                    cuda::set_pdl_paused(true);
                                     launch(&kb.qscore_graph, 48, 128, 0, s, &mut args![pooled, iqp, p_pos, p_slot, maxpos, m_i, qk])?;
                                     launch(&kb.qtopk, mm, 1024, 0, s, &mut args![p_pos, maxpos, ro0, qk, sp, np])?;
+                                    cuda::set_pdl_paused(false);
                                 } else {
                                     launch(&kb.qsel, mm, 1024, 0, s, &mut args![pooled, iqp, p_pos, p_slot, maxpos, qk, sp, np])?;
                                 }
@@ -1249,16 +1650,55 @@ impl Model {
                         }
                         self.mark("qsa")?;
                         let gt = b.gated.ptr;
-                        self.attn_rows(qo, kcp, vcp, qg, p_pos, p_slot, maxpos, gt, selp, ncp, mm)?;
+                        if bt.attn_tc && !any_long && seg_le8 && nseg >= env_usize("FERRITE_ATTN_SEG_MIN", 24) && attn_abl() == 0 && attnx() & 2 != 0 {
+                            launch2(&kb.attn_tc_fa8_seg, (2, ns), 256, 40 * 1024, s, &mut args![qo, kcp, vcp, qg, p_pos, p_slot, maxpos, gt, p_seg])?;
+                        } else if bt.attn_tc && m >= 64 && !capturing && attn_abl() == 0 && attnx() & 2 != 0 {
+                            for si in 0..nseg {
+                                let (sb0, sb1) = (seg[3 * si] as usize, seg[3 * si + 1] as usize);
+                                // Split segment at the exact QSA threshold (pos + 1 > 2051 -> comp > 0)
+                                let qsa_split = if selp != 0 {
+                                    (sb0..sb1).find(|&ri| rows[ri].pos + 1 > 2051).unwrap_or(sb1)
+                                } else { sb1 };
+                                if qsa_split > sb0 {
+                                    let (rs, re) = (sb0 as i32, qsa_split as i32);
+                                    let nb = ((qsa_split - sb0 + 7) / 8) as u32;
+                                    launch2(&kb.attn_tc_fa8, (2, nb), 256, 40 * 1024, s, &mut args![qo, kcp, vcp, qg, p_pos, p_slot, maxpos, gt, rs, re])?;
+                                }
+                                if sb1 > qsa_split {
+                                    let (rs, re) = (qsa_split as i32, sb1 as i32);
+                                    if attnx() & 4 != 0 {
+                                        let nb = ((sb1 - qsa_split + 3) / 4) as u32;
+                                        launch2(&kb.attn_tc_qsa_union4, (2, nb), 128, 44 * 1024, s, &mut args![qo, kcp, vcp, qg, p_pos, p_slot, maxpos, selp, ncp, gt, rs, re])?;
+                                    } else {
+                                        let nb = ((sb1 - qsa_split + 7) / 8) as u32;
+                                        launch2(&kb.attn_tc_qsa_union8, (2, nb), 256, 56 * 1024, s, &mut args![qo, kcp, vcp, qg, p_pos, p_slot, maxpos, selp, ncp, gt, rs, re])?;
+                                    }
+                                }
+                            }
+                        } else {
+                            self.attn_rows(qo, kcp, vcp, qg, p_pos, p_slot, maxpos, gt, selp, ncp, mm)?;
+                        }
                         self.mark("attn")?;
-                        self.glin(o, b.gated.ptr, ATTN_QOUT, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
-                        self.mark("mix_out")?;
+                        if mhc_mix_wb && o.fmt == crate::tc::MX8 && o.n == D && o.k % 128 == 0 {
+                            mix_out_deferred = Some((o, b.gated.ptr, ATTN_QOUT));
+                        } else {
+                            self.glin(o, b.gated.ptr, ATTN_QOUT, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
+                            self.mark("mix_out")?;
+                        }
                     }
                 }
-                let skip_mhc_inj = self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm, l.mhc.inject, b.inj_m.ptr)?;
-                self.mark("wb")?;
-                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true, skip_mhc_inj)?;
-                self.mark("hc_read")?;
+                if let Some((mo, x_ptr, k_dim)) = mix_out_deferred {
+                    self.mix_wb_hc_read_stripped(mo, x_ptr, k_dim, b.inj_a.ptr, &l.mhc, b.inj_m.ptr, m, hc_strip)?;
+                    self.mark("mix_wb_hc")?;
+                } else if mhc_rinv && hc_strip > 0 && m > hc_strip {
+                    self.wb_hc_read_stripped(false, false, b.inj_a.ptr, &l.mhc, b.inj_m.ptr, m, hc_strip)?;
+                    self.mark("hc_strip")?;
+                } else {
+                    let skip_mhc_inj = self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm, l.mhc.inject, b.inj_m.ptr, mhc_rinv)?;
+                    self.mark("wb")?;
+                    self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true, skip_mhc_inj, mhc_rinv)?;
+                    self.mark("hc_read")?;
+                }
                 self.gmulti_mix(&[
                     (crate::tc::BF16, l.gate, 0, 1.0, MOE_NE, b.rlog.ptr, MOE_NE),
                     (crate::tc::BF16, l.sgate, 0, 1.0, 1, b.slog.ptr, 1),
@@ -1278,29 +1718,63 @@ impl Model {
                 let tc = bt.tc.as_ref().ok_or("Qwen4 routed MoE requires FERRITE_TC=1")?;
                 tc.moe_group(b.ids.ptr, m * MOE_TOPK, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, s)?;
                 let mx_moe = if l.gu_h16 { mxh } else { mx };
-                tc.moe_f(l.gu_fmt, true, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, guo, m, s)?;
-                self.mark("exp_gu")?;
                 let (sgo, suo, sact) = (b.sgo.ptr, b.suo.ptr, b.sact.ptr);
-                let gbf: i32 = tc.bf16out as i32;
-                let sw_fn = if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
-                launch2(sw_fn, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
-                self.mark("swiglu")?;
-                tc.moe_f(l.dn_fmt, false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                if !l.gu_h16 && !l.dn_h16 && tc.can_moe_swiglu(l.gu_fmt, m) {
+                    tc.moe_gu_swiglu(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?;
+                    self.mark("exp_gu")?;
+                    launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
+                    self.mark("swiglu")?;
+                } else {
+                    tc.moe_f(l.gu_fmt, true, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, guo, m, s)?;
+                    self.mark("exp_gu")?;
+                    let gbf: i32 = tc.bf16out as i32;
+                    let sw_fn = if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
+                    launch2(sw_fn, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
+                    self.mark("swiglu")?;
+                }
+                if !l.dn_h16 && tc.can_moe_dn_acc(l.dn_fmt, m) {
+                    tc.moe_dn_acc(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, wt, dno, m, s)?;
+                    pending_acc = true;
+                } else {
+                    tc.moe_f(l.dn_fmt, false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                    pending_acc = false;
+                }
                 self.mark("exp_dn")?;
                 self.glin(&l.sd, b.sact.ptr, MOE_I, b.sd_out.ptr, D | crate::tc::BF16_OUT, m)?;
                 self.mark("shared")?;
                 pending = true;
             }
-            let mut skip_fin_norm = false;
-            if pending {
-                self.wb_moe_norm_b(m, true, self.fin.norm, 0, 0)?;
-                skip_fin_norm = true;
+            let fin_rinv = pending && rinv_ok && self.fin.mx.is_some();
+            if fin_rinv && hc_strip > 0 && m > hc_strip {
+                self.wb_hc_read_stripped(true, pending_acc, b.inj_m.ptr, &self.fin, 0, m, hc_strip)?;
+                self.mark("hc_strip")?;
+            } else {
+                let mut skip_fin_norm = false;
+                if pending {
+                    self.wb_moe_norm_b(m, true, pending_acc, self.fin.norm, 0, 0, fin_rinv)?;
+                    skip_fin_norm = true;
+                }
+                self.mark("wb")?;
+                self.hc_read_b(&self.fin, 0, m, skip_fin_norm, true, fin_rinv)?;
+                self.mark("hc_read")?;
             }
-            self.mark("wb")?;
-            self.hc_read_b(&self.fin, 0, m, skip_fin_norm, true)?;
-            self.mark("hc_read")?;
-            let use_head_fp4 = nl > 0 && nl <= 12 && self.lm_head_fp4.is_some();
-            if nl > 0 {
+            let use_head_fp4 = !head2 && nl > 0 && nl <= 12 && self.lm_head_fp4.is_some();
+            if head2 {
+                let (src, dst) = (b.mixed.ptr, b.lmx.ptr);
+                launch2(&kb.gather, ((D / 256) as u32, nl as u32), 256, 0, s, &mut args![src, p_lr, dst])?;
+                let (f4, w4, s4, g4) = h4.unwrap();
+                let l4 = Lin { fmt: f4, n: VOCAB, k: D, w: w4, sc: s4, ws2: g4, _own: vec![] };
+                self.glin(&l4, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
+                let (lg, v_, am, nul, kk) = (b.logits.ptr, VOCAB as i32, b.amax.ptr, 0u64, H2_K as i32);
+                launch(&kb.argmax, nl as u32, 1024, 0, s, &mut args![lg, v_, am, nul])?;
+                let (hi, cn, cv, ci, oi, ov) = (b.tk_hist.ptr, b.tk_cnt.ptr, b.tk_cv.ptr, b.tk_ci.ptr, b.tkp.ptr, b.tkp.ptr + (nl * H2_K * 4) as u64);
+                launch2(&kb.tk_hist, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi])?;
+                launch2(&kb.tk_collect, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi, cn, cv, ci, kk])?;
+                launch(&kb.tk_rank, nl as u32, 1024, 0, s, &mut args![cn, cv, ci, hi, oi, ov, kk])?;
+                // Re-score each row's H2_K candidates in-place against exact MXFP8 lm_head (zero gather copies, 8x less compute!)
+                let (hw, hs, lx, hy) = (self.lm_head.w, self.lm_head.sc, b.lmx.ptr, b.h2_y.ptr);
+                launch2(&kb.h2_rescore, ((H2_K / 4) as u32, nl as u32), 128, 0, s, &mut args![hw, hs, lx, oi, hy, kk])?;
+            } else if nl > 0 {
                 let (src, dst) = (b.mixed.ptr, b.lmx.ptr);
                 launch2(&kb.gather, ((D / 256) as u32, nl as u32), 256, 0, s, &mut args![src, p_lr, dst])?;
                 let (head_lin, mg_p) = if use_head_fp4 {
@@ -1311,6 +1785,14 @@ impl Model {
                 self.glin(head_lin, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
                 let (lg, v_, am) = (b.logits.ptr, VOCAB as i32, b.amax.ptr);
                 launch(&kb.argmax, nl as u32, 1024, 0, s, &mut args![lg, v_, am, mg_p])?;
+                if want_tk {
+                    let (oi, ov) = (b.tkp.ptr, b.tkp.ptr + (nl * 256) as u64);
+                    let (hi, cn, cv, ci) = (b.tk_hist.ptr, b.tk_cnt.ptr, b.tk_cv.ptr, b.tk_ci.ptr);
+                    launch2(&kb.tk_hist, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi])?;
+                    let kk = 64i32;
+                    launch2(&kb.tk_collect, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi, cn, cv, ci, kk])?;
+                    launch(&kb.tk_rank, nl as u32, 1024, 0, s, &mut args![cn, cv, ci, hi, oi, ov, kk])?;
+                }
             }
         }
         if capturing {
@@ -1319,16 +1801,64 @@ impl Model {
             bt.graphs.as_ref().unwrap().borrow_mut().insert(gkey, g);
         }
         let mut out = Vec::with_capacity(nl);
-        let used_fp4 = nl > 0 && nl <= 12 && self.lm_head_fp4.is_some();
-        if nl > 0 {
+        let used_fp4 = !head2 && nl > 0 && nl <= 12 && self.lm_head_fp4.is_some();
+        if head2 {
+            unsafe {
+                cuda::dtoh_async(bt.h_tkp.ptr, b.tkp.ptr, nl * H2_K * 8, s)?;
+                cuda::dtoh_async(bt.h_h2y.ptr, b.h2_y.ptr, nl * H2_K * 4, s)?;
+            }
+        } else if nl > 0 {
             unsafe {
                 cuda::dtoh_async(bt.h_amax.ptr, b.amax.ptr, nl * 4, s)?;
                 if used_fp4 { cuda::dtoh_async(bt.h_margin.ptr, b.margin.ptr, nl * 4, s)?; }
+                if want_tk {
+                    cuda::dtoh_async(bt.h_tkp.ptr, b.tkp.ptr, nl * 512, s)?;
+                }
             }
         }
         s.sync()?;
+        bt.tk_rows.set(if want_tk { nl } else { 0 });
         bt.last_nl.set(nl);
         bt.logits_fp4.set(used_fp4);
+        bt.h2_rows.set(0);
+        if head2 {
+            // Host side of the screen: exact (bf16-rounded, like argmax_b) logits of the candidates, ordered (value desc, id asc).
+            // A token outside the FP4 top-K has exact logit <= fK + err, so the exact top-n is certain once e_n - fK clears the margin.
+            let ids = unsafe { std::slice::from_raw_parts(bt.h_tkp.ptr as *const i32, nl * H2_K) };
+            let fv = unsafe { std::slice::from_raw_parts((bt.h_tkp.ptr as *const f32).add(nl * H2_K), nl * H2_K) };
+            let y = unsafe { std::slice::from_raw_parts(bt.h_h2y.ptr as *const f32, nl * H2_K) };
+            let am = unsafe { std::slice::from_raw_parts_mut(bt.h_amax.ptr as *mut i32, bt.vcap) };
+            let mg = unsafe { std::slice::from_raw_parts_mut(bt.h_margin.ptr as *mut f32, bt.vcap) };
+            let mut top = bt.h2_top.borrow_mut();
+            top.clear();
+            let mut ok = true;
+            for r in 0..nl {
+                if ids[r * H2_K] < 0 { ok = false; break; }
+                let mut c: Vec<(u32, f32)> = (0..H2_K).map(|j| {
+                    (ids[r * H2_K + j] as u32, crate::fp::bf16_to_f32(f32_to_bf16(y[r * H2_K + j])))
+                }).collect();
+                let ord = |a: &(u32, f32), b: &(u32, f32)| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0));
+                c.select_nth_unstable_by(63, ord);
+                c.truncate(64);
+                c.sort_unstable_by(ord);
+                let fk = fv[r * H2_K + H2_K - 1];
+                if !(c[0].1 - fk >= bt.h2_margin_g) { ok = false; break; }
+                am[r] = c[0].0 as i32; mg[r] = f32::INFINITY;
+                top.push((c, fk));
+            }
+            drop(top);
+            let (calls, fb_g, fb_s) = bt.h2_stats.get();
+            if ok {
+                // The logits buffer holds FP4 logits: mark it inexact so full-logit readers recompute the MXFP8 head first.
+                bt.logits_fp4.set(true);
+                bt.h2_rows.set(nl);
+                bt.h2_stats.set((calls + 1, fb_g, fb_s));
+            } else {
+                bt.h2_stats.set((calls + 1, fb_g + 1, fb_s));
+                bt.logits_fp4.set(true);
+                let _ = self.exact_head_range(0, nl)?;
+            }
+        }
         if used_fp4 { bt.head_calls.set(bt.head_calls.get() + 1); }
         self.mark("head")?;
         if nl > 0 {
@@ -1396,9 +1926,32 @@ impl Model {
     }
 
     /// Exact GPU top-64 (id, logit) for a logit row (2,000x less D2H than logits_of!).
-    pub fn topk64_of(&self, row: usize) -> R<Vec<(u32, f32)>> {
-        self.ensure_exact_logits()?;
+    pub fn set_want_topk(&self, v: bool) { if let Some(bt) = &self.bat { bt.want_tk.set(v); } }
+
+    pub fn head2_stats(&self) -> Option<(u64, u64, u64)> { self.bat.as_ref().filter(|b| b.head2).map(|b| b.h2_stats.get()) }
+
+    /// Exact top-64 (id, logit) of a logit row, sorted; `need_k` is how many leading entries the caller will actually use.
+    pub fn topk64_of(&self, row: usize, need_k: usize) -> R<Vec<(u32, f32)>> {
         let bt = self.bat.as_ref().ok_or("batch not enabled")?;
+        if row < bt.h2_rows.get() {
+            let top = bt.h2_top.borrow();
+            let (c, fk) = &top[row];
+            let k = if need_k == 0 { 64 } else { need_k.min(64) };
+            if c[k - 1].1 - *fk >= bt.h2_margin_s { return Ok(c.clone()); }
+            drop(top);
+            let st = bt.h2_stats.get();
+            bt.h2_stats.set((st.0, st.1, st.2 + 1));
+            bt.h2_rows.set(0);
+        }
+        if row < bt.tk_rows.get() {
+            let nl = bt.tk_rows.get();
+            let ids = unsafe { std::slice::from_raw_parts((bt.h_tkp.ptr as *const i32).add(row * 64), 64) };
+            let vals = unsafe { std::slice::from_raw_parts((bt.h_tkp.ptr as *const f32).add((nl + row) * 64), 64) };
+            if ids[0] >= 0 { return Ok((0..64).map(|i| (ids[i] as u32, vals[i])).collect()); }
+            if std::env::var("FERRITE_TK_DEBUG").is_ok() { eprintln!("tk fallback row {row} nl {nl} n {}", ids[1]); }
+        }
+        // 2-stage fallback: candidate overflow, FP4 head, or a pass that did not ask for top-k.
+        self.ensure_exact_logits()?;
         let b = &bt.b;
         let lg_p = b.logits.ptr + (row * VOCAB * 4) as u64;
         let (v_i, ti, tv, oi, ov) = (VOCAB as i32, b.tk_tmp_i.ptr, b.tk_tmp_v.ptr, b.tk_out_i.ptr, b.tk_out_v.ptr);
@@ -1440,6 +1993,13 @@ impl Model {
             bt.hist[slot] = h;
         }
         if cseg.is_empty() { return Ok(()); }
+        let defer_gdn = {
+            let bt = self.bat.as_ref().unwrap();
+            bt.lazy_gdn && bt.b.n_gdn > 0
+        };
+        if defer_gdn && self.bat.as_ref().unwrap().pend_gdn.iter().any(|x| x.1 > 0) {
+            self.flush_pend_gdn(None)?;
+        }
         let bt = self.bat.as_ref().unwrap();
         let b = &bt.b;
         unsafe {
@@ -1450,12 +2010,26 @@ impl Model {
         let (cs, mmx_i) = (b.cseg.ptr, bt.vcap as i32);
         if b.n_gdn > 0 {
             let (ents_p, ng_i) = (b.gdn_ents.ptr, b.n_gdn as i32);
-            let (curb_p, gb_p, db_p, kb_p) = (b.curb.ptr, b.gbuf.ptr, b.dbuf.ptr, b.kbuf.ptr);
+            let curb_p = b.curb.ptr;
             launch2(&bt.k.ccommit_all, ((SD / 256) as u32, (b.n_gdn as u32) * ns), 256, 0, &self.s, &mut args![ents_p, ng_i, curb_p, mmx_i, cs])?;
-            launch2(&bt.k.gcommit_all, (GDN_NV as u32, (b.n_gdn as u32) * ns), 128, 0, &self.s, &mut args![ents_p, ng_i, gb_p, db_p, kb_p, mmx_i, cs])?;
+            if !defer_gdn {
+                let (gb_p, db_p, kb_p) = if bt.gbuf_cur == 0 {
+                    (b.gbuf.ptr, b.dbuf.ptr, b.kbuf.ptr)
+                } else {
+                    (b.gbuf2.ptr, b.dbuf2.ptr, b.kbuf2.ptr)
+                };
+                launch2(&bt.k.gcommit_all, (GDN_NV as u32, 4 * (b.n_gdn as u32) * ns), 128, 0, &self.s, &mut args![ents_p, ng_i, gb_p, db_p, kb_p, mmx_i, cs])?;
+            }
         }
         let (tl, nrb) = (bt.tails.ptr, b.nrb.ptr);
         launch2(&bt.k.ple_commit, ((SD / 256) as u32, ns), 256, 0, &self.s, &mut args![tl, nrb, cs])?;
+        if defer_gdn {
+            let bt = self.bat.as_mut().unwrap();
+            for chunk in cseg.chunks_exact(3) {
+                bt.pend_gdn[chunk[2] as usize] = (chunk[0], chunk[1]);
+            }
+            bt.pend_gdn_buf = bt.gbuf_cur;
+        }
         Ok(())
     }
 
@@ -1471,16 +2045,413 @@ impl Model {
         cuda::set_pdl_paused(false);
         r
     }
-    pub fn dflash_draft(&mut self, reqs: &[(usize, usize, u32, f32, bool)], uniforms: &[f32], bsz_req: usize) -> R<Vec<(Vec<u32>, Vec<[u32; crate::dflash::DF_TOPK]>, Vec<[f32; crate::dflash::DF_TOPK]>)>> {
+    pub fn dflash_sub_hi(&self) -> u32 { self.dflash.as_ref().map(|d| d.sub_vocab_hi).unwrap_or(0) }
+    pub fn dflash_draft(&mut self, reqs: &[(usize, usize, u32, f32, bool, f32)], uniforms: &[f32], bsz_req: usize, use_sub: bool) -> R<Vec<(Vec<u32>, Vec<[u32; crate::dflash::DF_TOPK]>, Vec<[f32; crate::dflash::DF_TOPK]>)>> {
         let df = self.dflash.as_mut().ok_or("dflash not loaded")?;
         let bt = self.bat.as_ref().ok_or("batch not enabled")?;
         let tc = bt.tc.as_ref().ok_or("dflash requires FERRITE_TC=1")?;
         let lm_use = self.lm_head_fp4.as_ref().unwrap_or(&self.lm_head);
         let lm = (lm_use.fmt, lm_use.w, lm_use.sc, lm_use.ws2);
         cuda::set_pdl_paused(true);
-        let r = df.draft_blocks(reqs, uniforms, bsz_req, self.embed, lm, tc, bt.b.skp.ptr, &self.s);
+        let r = df.draft_blocks(reqs, uniforms, bsz_req, use_sub, self.embed, lm, tc, bt.b.skp.ptr, &self.s);
         cuda::set_pdl_paused(false);
         r
+    }
+    pub fn dflash_draft_tree(&mut self, reqs: &[(usize, usize, u32, f32, bool, f32)], bsz_req: usize, tree_b: usize, use_sub: bool) -> R<Vec<crate::dflash::DraftTree>> {
+        let df = self.dflash.as_mut().ok_or("dflash not loaded")?;
+        let bt = self.bat.as_ref().ok_or("batch not enabled")?;
+        let tc = bt.tc.as_ref().ok_or("dflash requires FERRITE_TC=1")?;
+        let lm_use = self.lm_head_fp4.as_ref().unwrap_or(&self.lm_head);
+        let lm = (lm_use.fmt, lm_use.w, lm_use.sc, lm_use.ws2);
+        cuda::set_pdl_paused(true);
+        let r = df.draft_tree(reqs, bsz_req, tree_b, use_sub, self.embed, lm, tc, bt.b.skp.ptr, &self.s);
+        cuda::set_pdl_paused(false);
+        r
+    }
+
+    /// 100% CUDA-graphed bit-exact speculative tree verification pass (TreeWY GDN + exact ancestor-masked GQA + PLE tree).
+    /// Does NOT mutate recurrent/conv/PLE state; call `commit_tree` with the accepted path afterward.
+    pub fn forward_tree(&mut self, slot: usize, pos0: usize, tree: &crate::dflash::DraftTree) -> R<Vec<u32>> {
+        self.flush_pend_gdn(None)?;
+        let m = tree.n;
+        {
+            let bt = self.bat.as_ref().ok_or("batch not enabled")?;
+            if m < 2 || m > crate::dflash::TREE_MAX || m > bt.vcap {
+                return Err(format!("forward_tree: invalid m={m}").into());
+            }
+            if slot >= bt.nslot || pos0 + m > bt.maxpos {
+                return Err(format!("forward_tree: slot {slot} pos0 {pos0} m {m} out of range").into());
+            }
+        }
+        let mut meta: Vec<i32> = Vec::with_capacity(4 * m);
+        for u in 0..m { meta.push(tree.toks[u] as i32); }
+        for u in 0..m { meta.push((pos0 + tree.dep[u] as usize) as i32); }
+        for _ in 0..m { meta.push(slot as i32); }
+        for u in 0..m { meta.push(u as i32); }
+
+        let mut tm = [0i32; 82];
+        tm[0] = slot as i32;
+        tm[1] = pos0 as i32;
+        for u in 0..m {
+            tm[2 + u] = tree.par[u];
+            tm[18 + u] = tree.msk[u] as i32;
+            tm[34 + u] = (pos0 + m - 1) as i32;
+            tm[50 + u] = ((pos0 & !3).saturating_sub(1)) as i32;
+        }
+
+        let ple_gpu = self.ple.gtab != 0;
+        let mut emb = vec![0u16; if ple_gpu { 0 } else { m * D }];
+        let mut pids: Vec<i32> = Vec::with_capacity(if ple_gpu { m * 16 } else { 0 });
+        {
+            let bt = self.bat.as_mut().unwrap();
+            let pre = bt.hist[slot];
+            for u in 0..m {
+                if pos0 + tree.dep[u] as usize >= 2052 { bt.long_rows += 1; }
+                let p1 = tree.par[u];
+                let p2 = if p1 >= 0 { tree.par[p1 as usize] } else { -1 };
+                let mut hu = if p1 < 0 {
+                    pre
+                } else if p2 < 0 {
+                    [pre[1], tree.toks[p1 as usize] as i64]
+                } else {
+                    [tree.toks[p2 as usize] as i64, tree.toks[p1 as usize] as i64]
+                };
+                if ple_gpu { pids.extend_from_slice(&Self::ple_ids(&self.ple, &mut hu, tree.toks[u])); }
+                else { Self::ple_row(&self.ple, &self.view, &mut hu, tree.toks[u], &mut emb[u * D..(u + 1) * D]); }
+            }
+        }
+        let bt = self.bat.as_ref().unwrap();
+        let b = &bt.b;
+        unsafe {
+            std::ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, bt.h_meta.ptr, meta.len() * 4);
+            cuda::htod_async(b.meta.ptr, bt.h_meta.ptr, meta.len() * 4, &self.s)?;
+            std::ptr::copy_nonoverlapping(tm.as_ptr() as *const u8, bt.h_tree_meta.ptr, 66 * 4);
+            cuda::htod_async(b.tree_meta.ptr, bt.h_tree_meta.ptr, 66 * 4, &self.s)?;
+            if ple_gpu {
+                std::ptr::copy_nonoverlapping(pids.as_ptr() as *const u8, bt.h_pids.ptr, pids.len() * 4);
+                cuda::htod_async(b.pids.ptr, bt.h_pids.ptr, pids.len() * 4, &self.s)?;
+            } else {
+                b.emb.upload(&emb)?;
+                self._d.sync()?;
+            }
+        }
+        let mp = b.meta.ptr;
+        let (p_ids, p_pos, p_slot, p_lr) = (mp, mp + 4 * m as u64, mp + 8 * m as u64, mp + 12 * m as u64);
+        let tp = b.tree_meta.ptr;
+        let (p_hdr, p_par, p_msk, p_tpos_end, p_qsa_pos) = (tp, tp + 8, tp + 72, tp + 136, tp + 200);
+        let s = &self.s; let kb = &bt.k; let mm = m as u32; let mi = m as i32;
+        let maxpos = bt.maxpos as i32;
+        let any_long = (pos0 >> 2) > 512;
+        let (e, h) = (self.embed, b.h.ptr);
+        if let Some(p) = &bt.prof { p.borrow_mut().2 += 1; }
+        let nl = m;
+        let h4 = match (&self.lm_head_fp4, &self.dflash) {
+            (Some(l), _) => Some((l.fmt, l.w, l.sc, l.ws2)),
+            (None, Some(df)) => df.head_fp4(),
+            _ => None,
+        };
+        let head2 = bt.head2 && h4.is_some() && nl <= bt.h2_maxnl && self.lm_head.fmt == crate::tc::MX8;
+        let want_tk = !head2 && bt.want_tk.get() && self.lm_head_fp4.is_none();
+        let gkey = (m, any_long, head2, want_tk);
+        let (mut capturing, mut replayed) = (false, false);
+        if let Some(gs) = &bt.tgraphs {
+            if let Some(g) = gs.borrow().get(&gkey) { s.launch_graph(g)?; replayed = true; }
+            if !replayed && gs.borrow().len() < 128 { s.begin_capture()?; capturing = true; }
+        }
+        if !replayed {
+            launch2(&kb.embed, ((SD / 256) as u32, mm), 256, 0, s, &mut args![e, p_ids, h])?;
+            if ple_gpu {
+                let (gt, pi, g, em) = (self.ple.gtab, b.pids.ptr, self.ple.g, b.emb.ptr);
+                launch2(&kb.pleg, (16, mm), PLE_HD as u32, 0, s, &mut args![gt, pi, g, em])?;
+            }
+            let mut pending = false;
+            for vi in 0..self.vl.len() {
+                let wl = self.vl[vi];
+                let l = &self.layers[wl]; let lsl = &bt.ls[vi];
+                if !self.loop_marks.is_empty() {
+                    let (starts, ends) = (self.loop_marks.iter().any(|x| x.0 == vi), self.loop_marks.iter().find(|x| x.1 == vi).map(|x| x.2));
+                    if (starts || ends.is_some()) && pending { self.wb_moe_b(m, true, false)?; pending = false; }
+                    if let Some(al) = ends {
+                        let hp = b.h.ptr;
+                        let svp = bt.loop_save.as_ref().ok_or("loop save buffer missing")?.ptr;
+                        launch2(&kb.lerp, ((SD / 256) as u32, mm), 256, 0, s, &mut args![hp, svp, al])?;
+                    }
+                    if starts {
+                        let svp = bt.loop_save.as_ref().ok_or("loop save buffer missing")?.ptr;
+                        cuda::copy_d2d(svp, b.h.ptr, m * SD * 2, s)?;
+                    }
+                }
+                let li = vi;
+                let mut skip_ahc_norm = false;
+                if wl == 1 {
+                    if pending { self.wb_moe_b(m, true, false)?; pending = false; }
+                    self.gmulti(crate::tc::BF16, &[(self.ple.key, 0, 1.0, SD, b.keys.ptr, SD), (self.ple.val, 0, 1.0, D, b.vals.ptr, D)], b.emb.ptr, D, D, m)?;
+                    let (k, v, nk, nq, nc, cw, tl, nrb) = (b.keys.ptr, b.vals.ptr, self.ple.nk, self.ple.nq, self.ple.nc, self.ple.cw, bt.tails.ptr, b.nrb.ptr);
+                    launch2(&kb.ple_apply_tree, (4, 1), 1024, (9 * D * 2) as u32, s, &mut args![h, k, v, nk, nq, nc, cw, tl, p_hdr, p_par, mi, nrb])?;
+                }
+                let mut skip_ahc_inj = false;
+                if pending {
+                    skip_ahc_inj = self.wb_moe_norm_b(m, true, false, l.ahc.norm, l.ahc.inject, b.inj_a.ptr, false)?;
+                    skip_ahc_norm = true;
+                }
+                self.hc_read_b(&l.ahc, b.inj_a.ptr, m, skip_ahc_norm, skip_ahc_inj, false)?;
+                if let Some(df) = &self.dflash {
+                    cuda::set_pdl_paused(true);
+                    df.record_tap(wl, b.mixed.ptr, m, s)?;
+                    cuda::set_pdl_paused(false);
+                }
+                match &l.mix {
+                    Mix::Gdn { qkv, z, b: wb, a: wa, conv, a_log, dt_bias, norm, out } => {
+                        self.gmulti_mix(&[
+                            (qkv.fmt, qkv.w, qkv.sc, qkv.ws2, qkv.n, b.p_qkv.ptr, SD | crate::tc::BF16_OUT),
+                            (z.fmt, z.w, z.sc, z.ws2, z.n, b.z.ptr, GDN_VDIM | crate::tc::BF16_OUT),
+                            (crate::tc::BF16, *wb, 0, 1.0, GDN_NV, b.ba.ptr, GDN_BA),
+                            (crate::tc::BF16, *wa, 0, 1.0, GDN_NV, b.ba.ptr + (GDN_NV * 4) as u64, GDN_BA),
+                        ], b.mixed.ptr, D, D, m)?;
+                        let (pq, cs, cwp, ga) = (b.p_qkv.ptr, lsl.conv.as_ref().unwrap().ptr, *conv, b.gact.ptr);
+                        let vcap_u = bt.vcap as u64;
+                        let curb = b.curb.ptr + (li as u64) * vcap_u * (SD as u64) * 2;
+                        launch2(&kb.gdn_conv_tree, ((SD / 256) as u32, 1), 256, 0, s, &mut args![pq, cs, cwp, ga, curb, p_hdr, p_par, mi])?;
+                        let (zp, bap, al, dtb, nw, st, go) = (b.z.ptr, b.ba.ptr, *a_log, *dt_bias, *norm, lsl.st.as_ref().unwrap().ptr, b.gout.ptr);
+                        let (gb, db, kbp) = (
+                            b.gbuf.ptr + li as u64 * vcap_u * (GDN_NV as u64) * 4,
+                            b.dbuf.ptr + li as u64 * vcap_u * (GDN_VDIM as u64) * 4,
+                            b.kbuf.ptr + li as u64 * vcap_u * 2048 * 4,
+                        );
+                        let (gq, gbe, gy) = (b.gq.ptr, b.gbeta.ptr, b.gy.ptr);
+                        launch2(&kb.gpre, (4, mm), 128, 0, s, &mut args![ga, bap, al, dtb, gq, kbp, gb, gbe])?;
+                        launch2(&kb.gdn_treewy, (GDN_NV as u32, 4), 128, 0, s, &mut args![ga, gq, kbp, gb, gbe, st, p_hdr, p_par, mi, db, gy])?;
+                        launch2(&kb.gpost, (8, mm), 128, 0, s, &mut args![gy, zp, nw, go])?;
+                        self.glin(out, b.gout.ptr, GDN_VDIM, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
+                    }
+                    Mix::Attn { q, k, v, qn, kn, o, idx, iqn, ikn } => {
+                        if bt.qsa {
+                            self.gmulti_mix(&[
+                                (q.fmt, q.w, q.sc, q.ws2, q.n, b.qg.ptr, ATTN_QG | crate::tc::BF16_OUT),
+                                (k.fmt, k.w, k.sc, k.ws2, k.n, b.kf.ptr, 512),
+                                (v.fmt, v.w, v.sc, v.ws2, v.n, b.vf.ptr, 512),
+                                (crate::tc::BF16, *idx, 0, 1.0, 640, b.iqk.ptr, 640),
+                            ], b.mixed.ptr, D, D, m)?;
+                        } else {
+                            self.gmulti(q.fmt, &[
+                                (q.w, q.sc, q.ws2, q.n, b.qg.ptr, ATTN_QG | crate::tc::BF16_OUT),
+                                (k.w, k.sc, k.ws2, k.n, b.kf.ptr, 512),
+                                (v.w, v.sc, v.ws2, v.n, b.vf.ptr, 512),
+                            ], b.mixed.ptr, D, D, m)?;
+                        }
+                        let (qg, kf, vf_p, qnp, knp, ifr, qo, kcp, vcp) = (
+                            b.qg.ptr, b.kf.ptr, b.vf.ptr, *qn, *kn, self.inv_freq.ptr, b.qout.ptr,
+                            lsl.kc.as_ref().unwrap().ptr, lsl.vc.as_ref().unwrap().ptr,
+                        );
+                        launch2(&kb.attn_prep_tree, ((ATTN_NQ + 2) as u32, mm), 256, 0, s, &mut args![qg, kf, vf_p, qnp, knp, ifr, p_pos, p_hdr, maxpos, qo, kcp, vcp])?;
+                        let (mut selp, mut ncp) = (0u64, 0u64);
+                        if bt.qsa {
+                            let (iqk, iqp, ikc, pooled) = (b.iqk.ptr, b.iq.ptr, lsl.ikc.as_ref().unwrap().ptr, lsl.pooled.as_ref().unwrap().ptr);
+                            let (iqn_, _ikn_) = (*iqn, *ikn);
+                            if any_long { cuda::set_pdl_paused(true); }
+                            launch2(&kb.qsa_prep_tree, (5, mm), 128, 0, s, &mut args![iqk, iqn_, ifr, p_pos, p_hdr, maxpos, iqp, ikc])?;
+                            if any_long {
+                                let (qk, sp, np, ro0) = (b.qkeys.ptr, b.sel.ptr, b.ncomp.ptr, 0i32);
+                                launch(&kb.qscore_graph, 48, 128, 0, s, &mut args![pooled, iqp, p_qsa_pos, p_slot, maxpos, mi, qk])?;
+                                launch(&kb.qtopk, mm, 1024, 0, s, &mut args![p_qsa_pos, maxpos, ro0, qk, sp, np])?;
+                                selp = sp; ncp = np;
+                            }
+                        }
+                        let (pa, ml, gt) = (b.apart.ptr, b.aml.ptr, b.gated.ptr);
+                        unsafe { kb.attn_tc_tree.launch((16, 2, mm), (128, 1, 1), 0, s.s, &mut args![qo, kcp, vcp, p_hdr, maxpos, mi, p_msk, selp, ncp, pa, ml])?; }
+                        if bt.qsa && any_long { cuda::set_pdl_paused(false); }
+                        launch2(&kb.attn_comb, (ATTN_NQ as u32, mm), 256, 0, s, &mut args![pa, ml, qg, p_tpos_end, ncp, gt])?;
+                        self.glin(o, b.gated.ptr, ATTN_QOUT, b.branch.ptr, D | crate::tc::BF16_OUT, m)?;
+                    }
+                }
+                let skip_mhc_inj = self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm, l.mhc.inject, b.inj_m.ptr, false)?;
+                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true, skip_mhc_inj, false)?;
+                self.gmulti_mix(&[
+                    (crate::tc::BF16, l.gate, 0, 1.0, MOE_NE, b.rlog.ptr, MOE_NE),
+                    (crate::tc::BF16, l.sgate, 0, 1.0, 1, b.slog.ptr, 1),
+                    (l.sg.fmt, l.sg.w, l.sg.sc, l.sg.ws2, MOE_I, b.sgo.ptr, MOE_I),
+                    (l.su.fmt, l.su.w, l.su.sc, l.su.ws2, MOE_I, b.suo.ptr, MOE_I),
+                ], b.mixed.ptr, D, D, m)?;
+                let (rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids) = (
+                    b.rlog.ptr, b.slog.ptr, l.experts.ptr, b.mixed.ptr, b.mixed_h16.ptr, b.gu_out.ptr, b.eact.ptr, b.dn_out.ptr,
+                    0u64, 0u64, b.wts.ptr, b.ids.ptr,
+                );
+                if l.gu_h16 {
+                    launch(&kb.topk_h16, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids])?;
+                } else {
+                    launch(&kb.topk, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, guo, ea, dno, gtab, dtab, wt, ids])?;
+                }
+                let tc = bt.tc.as_ref().ok_or("Qwen4 routed MoE requires FERRITE_TC=1")?;
+                tc.moe_group(b.ids.ptr, m * MOE_TOPK, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, s)?;
+                let mx_moe = if l.gu_h16 { mxh } else { mx };
+                let (sgo, suo, sact) = (b.sgo.ptr, b.suo.ptr, b.sact.ptr);
+                if !l.gu_h16 && !l.dn_h16 && tc.can_moe_swiglu(l.gu_fmt, m) {
+                    tc.moe_gu_swiglu(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?;
+                    launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
+                } else {
+                    tc.moe_f(l.gu_fmt, true, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, guo, m, s)?;
+                    let gbf: i32 = tc.bf16out as i32;
+                    let sw_fn = if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
+                    launch2(sw_fn, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
+                }
+                tc.moe_f(l.dn_fmt, false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                self.glin(&l.sd, b.sact.ptr, MOE_I, b.sd_out.ptr, D | crate::tc::BF16_OUT, m)?;
+                pending = true;
+            }
+            let mut skip_fin_norm = false;
+            if pending {
+                self.wb_moe_norm_b(m, true, false, self.fin.norm, 0, 0, false)?;
+                skip_fin_norm = true;
+            }
+            self.hc_read_b(&self.fin, 0, m, skip_fin_norm, true, false)?;
+            let use_head_fp4 = !head2 && nl <= 12 && self.lm_head_fp4.is_some();
+            if head2 {
+                let (src, dst) = (b.mixed.ptr, b.lmx.ptr);
+                launch2(&kb.gather, ((D / 256) as u32, nl as u32), 256, 0, s, &mut args![src, p_lr, dst])?;
+                let (f4, w4, s4, g4) = h4.unwrap();
+                let l4 = Lin { fmt: f4, n: VOCAB, k: D, w: w4, sc: s4, ws2: g4, _own: vec![] };
+                self.glin(&l4, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
+                let (lg, v_, am, nul, kk) = (b.logits.ptr, VOCAB as i32, b.amax.ptr, 0u64, H2_K as i32);
+                launch(&kb.argmax, nl as u32, 1024, 0, s, &mut args![lg, v_, am, nul])?;
+                let (hi, cn, cv, ci, oi, ov) = (b.tk_hist.ptr, b.tk_cnt.ptr, b.tk_cv.ptr, b.tk_ci.ptr, b.tkp.ptr, b.tkp.ptr + (nl * H2_K * 4) as u64);
+                launch2(&kb.tk_hist, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi])?;
+                launch2(&kb.tk_collect, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi, cn, cv, ci, kk])?;
+                launch(&kb.tk_rank, nl as u32, 1024, 0, s, &mut args![cn, cv, ci, hi, oi, ov, kk])?;
+                let (hw, hs, lx, hy) = (self.lm_head.w, self.lm_head.sc, b.lmx.ptr, b.h2_y.ptr);
+                launch2(&kb.h2_rescore, ((H2_K / 4) as u32, nl as u32), 128, 0, s, &mut args![hw, hs, lx, oi, hy, kk])?;
+            } else {
+                let (src, dst) = (b.mixed.ptr, b.lmx.ptr);
+                launch2(&kb.gather, ((D / 256) as u32, nl as u32), 256, 0, s, &mut args![src, p_lr, dst])?;
+                let (head_lin, mg_p) = if use_head_fp4 {
+                    (self.lm_head_fp4.as_ref().unwrap(), b.margin.ptr)
+                } else {
+                    (&self.lm_head, 0u64)
+                };
+                self.glin(head_lin, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
+                let (lg, v_, am) = (b.logits.ptr, VOCAB as i32, b.amax.ptr);
+                launch(&kb.argmax, nl as u32, 1024, 0, s, &mut args![lg, v_, am, mg_p])?;
+                if want_tk {
+                    let (oi, ov) = (b.tkp.ptr, b.tkp.ptr + (nl * 256) as u64);
+                    let (hi, cn, cv, ci) = (b.tk_hist.ptr, b.tk_cnt.ptr, b.tk_cv.ptr, b.tk_ci.ptr);
+                    launch2(&kb.tk_hist, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi])?;
+                    let kk = 64i32;
+                    launch2(&kb.tk_collect, (32, nl as u32), 256, 0, s, &mut args![lg, v_, am, hi, cn, cv, ci, kk])?;
+                    launch(&kb.tk_rank, nl as u32, 1024, 0, s, &mut args![cn, cv, ci, hi, oi, ov, kk])?;
+                }
+            }
+        }
+        if capturing {
+            let g = s.end_capture()?;
+            s.launch_graph(&g)?;
+            bt.tgraphs.as_ref().unwrap().borrow_mut().insert(gkey, g);
+        }
+        let used_fp4 = !head2 && nl <= 12 && self.lm_head_fp4.is_some();
+        if head2 {
+            unsafe {
+                cuda::dtoh_async(bt.h_tkp.ptr, b.tkp.ptr, nl * H2_K * 8, s)?;
+                cuda::dtoh_async(bt.h_h2y.ptr, b.h2_y.ptr, nl * H2_K * 4, s)?;
+            }
+        } else {
+            unsafe {
+                cuda::dtoh_async(bt.h_amax.ptr, b.amax.ptr, nl * 4, s)?;
+                if used_fp4 { cuda::dtoh_async(bt.h_margin.ptr, b.margin.ptr, nl * 4, s)?; }
+                if want_tk { cuda::dtoh_async(bt.h_tkp.ptr, b.tkp.ptr, nl * 512, s)?; }
+            }
+        }
+        s.sync()?;
+        bt.tk_rows.set(if want_tk { nl } else { 0 });
+        bt.last_nl.set(nl);
+        bt.logits_fp4.set(used_fp4);
+        bt.h2_rows.set(0);
+        if head2 {
+            let ids = unsafe { std::slice::from_raw_parts(bt.h_tkp.ptr as *const i32, nl * H2_K) };
+            let fv = unsafe { std::slice::from_raw_parts((bt.h_tkp.ptr as *const f32).add(nl * H2_K), nl * H2_K) };
+            let y = unsafe { std::slice::from_raw_parts(bt.h_h2y.ptr as *const f32, nl * H2_K) };
+            let am = unsafe { std::slice::from_raw_parts_mut(bt.h_amax.ptr as *mut i32, bt.vcap) };
+            let mg = unsafe { std::slice::from_raw_parts_mut(bt.h_margin.ptr as *mut f32, bt.vcap) };
+            let mut top = bt.h2_top.borrow_mut();
+            top.clear();
+            let mut ok = true;
+            for r in 0..nl {
+                if ids[r * H2_K] < 0 { ok = false; break; }
+                let mut c: Vec<(u32, f32)> = (0..H2_K).map(|j| {
+                    (ids[r * H2_K + j] as u32, crate::fp::bf16_to_f32(f32_to_bf16(y[r * H2_K + j])))
+                }).collect();
+                let ord = |a: &(u32, f32), b: &(u32, f32)| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0));
+                c.select_nth_unstable_by(63, ord);
+                c.truncate(64);
+                c.sort_unstable_by(ord);
+                let fk = fv[r * H2_K + H2_K - 1];
+                if !(c[0].1 - fk >= bt.h2_margin_g) { ok = false; break; }
+                am[r] = c[0].0 as i32; mg[r] = f32::INFINITY;
+                top.push((c, fk));
+            }
+            drop(top);
+            let (calls, fb_g, fb_s) = bt.h2_stats.get();
+            if ok {
+                bt.logits_fp4.set(true);
+                bt.h2_rows.set(nl);
+                bt.h2_stats.set((calls + 1, fb_g, fb_s));
+            } else {
+                bt.h2_stats.set((calls + 1, fb_g + 1, fb_s));
+                bt.logits_fp4.set(true);
+                let _ = self.exact_head_range(0, nl)?;
+            }
+        }
+        let am = unsafe { std::slice::from_raw_parts(bt.h_amax.ptr as *const i32, nl) };
+        Ok((0..nl).map(|i| am[i] as u32).collect())
+    }
+
+    /// Commit winning tree path `path[0..n]` (indices into tree nodes, ascending with path[0]==0) into GDN, PLE, and KV caches.
+    pub fn commit_tree(&mut self, slot: usize, pos0: usize, path: &[usize], toks: &[u32]) -> R<()> {
+        let n = path.len();
+        if n == 0 { return Ok(()); }
+        {
+            let bt = self.bat.as_mut().ok_or("batch not enabled")?;
+            let mut h = bt.hist[slot];
+            for &u in path { h = [h[1], toks[u] as i64]; }
+            bt.hist[slot] = h;
+        }
+        let bt = self.bat.as_ref().unwrap();
+        let b = &bt.b;
+        let path_i: Vec<i32> = path.iter().map(|&u| u as i32).collect();
+        let p_path = b.tree_meta.ptr + 264;
+        unsafe {
+            std::ptr::copy_nonoverlapping(path_i.as_ptr() as *const u8, bt.h_tree_meta.ptr.add(264), n * 4);
+            cuda::htod_async(p_path, bt.h_tree_meta.ptr.add(264), n * 4, &self.s)?;
+        }
+        let (sl_i, p0_i, n_i, mmx_i, maxpos) = (slot as i32, pos0 as i32, n as i32, bt.vcap as i32, bt.maxpos as i32);
+        if b.n_gdn > 0 {
+            let (ents_p, ng_i) = (b.gdn_ents.ptr, b.n_gdn as i32);
+            let (curb_p, gb_p, db_p, kb_p) = (b.curb.ptr, b.gbuf.ptr, b.dbuf.ptr, b.kbuf.ptr);
+            launch2(&bt.k.gdn_conv_commit_tree_all, ((SD / 256) as u32, b.n_gdn as u32), 256, 0, &self.s, &mut args![ents_p, ng_i, curb_p, mmx_i, sl_i, p_path, n_i])?;
+            launch2(&bt.k.gdn_commit_tree_all, (GDN_NV as u32, 4 * b.n_gdn as u32), 128, 0, &self.s, &mut args![ents_p, ng_i, gb_p, db_p, kb_p, mmx_i, sl_i, p_path, n_i])?;
+        }
+        let (tl, nrb) = (bt.tails.ptr, b.nrb.ptr);
+        launch(&bt.k.ple_commit_tree, (SD / 256) as u32, 256, 0, &self.s, &mut args![tl, nrb, sl_i, p_path, n_i])?;
+        if b.n_attn > 0 {
+            let aents_p = b.attn_ents.ptr;
+            launch(&bt.k.attn_kv_compact_tree, b.n_attn as u32, 256, 0, &self.s, &mut args![aents_p, sl_i, p0_i, maxpos, p_path, n_i])?;
+            if bt.qsa && (0..n).any(|j| ((pos0 + j) & 3) == 3) {
+                let mut pm = [0i32; 32];
+                for j in 0..n { pm[j] = (pos0 + j) as i32; pm[16 + j] = sl_i; }
+                let p_qpos = b.tree_meta.ptr + 328;
+                let p_qslt = b.tree_meta.ptr + 392;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(pm.as_ptr() as *const u8, bt.h_tree_meta.ptr.add(328), 32 * 4);
+                    cuda::htod_async(p_qpos, bt.h_tree_meta.ptr.add(328), 32 * 4, &self.s)?;
+                }
+                let ifr = self.inv_freq.ptr;
+                for (vi, &wl) in self.vl.iter().enumerate() {
+                    if let Mix::Attn { ikn, .. } = &self.layers[wl].mix {
+                        let lsl = &bt.ls[vi];
+                        let (ikc, ikn_, pooled) = (lsl.ikc.as_ref().unwrap().ptr, *ikn, lsl.pooled.as_ref().unwrap().ptr);
+                        launch(&bt.k.qpool, n as u32, 128, 0, &self.s, &mut args![ikc, ikn_, ifr, p_qpos, p_qslt, maxpos, pooled])?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn stash_streams(&self, idx: &[i32]) -> R<()> {
@@ -1552,7 +2523,7 @@ impl Model {
             self.glin(&mt.fc_h, b.mhn.ptr, D, b.mhsp.ptr, D, 4 * m)?;
             { let (eo, hsp) = (b.meo.ptr, b.mhsp.ptr); launch2(&kb.addst, ((D / 256) as u32, mm), 256, 0, s, &mut args![eo, hsp, h])?; }
             let l = &mt.layer; let lsl = bt.mls.as_ref().unwrap();
-            self.hc_read_b(&l.ahc, b.inj_a.ptr, m, false, false)?;
+            self.hc_read_b(&l.ahc, b.inj_a.ptr, m, false, false, false)?;
             if let Mix::Attn { q, k, v, qn, kn, o, idx, iqn, ikn } = &l.mix {
                 self.gmulti(crate::tc::BF16, &[
                     (q.w, 0, 1.0, q.n, b.qg.ptr, ATTN_QG | crate::tc::BF16_OUT),
@@ -1591,8 +2562,8 @@ impl Model {
             }
             let (m, mm, p_lr) = (m2, mm2, plr2);
             if m > 0 {
-                let skip_mhc_inj = self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm, l.mhc.inject, b.inj_m.ptr)?;
-                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true, skip_mhc_inj)?;
+                let skip_mhc_inj = self.wb_branch_norm_b(m, b.inj_a.ptr, l.mhc.norm, l.mhc.inject, b.inj_m.ptr, false)?;
+                self.hc_read_b(&l.mhc, b.inj_m.ptr, m, true, skip_mhc_inj, false)?;
                 self.gmulti(crate::tc::BF16, &[
                     (l.gate, 0, 1.0, MOE_NE, b.rlog.ptr, MOE_NE),
                     (l.sgate, 0, 1.0, 1, b.slog.ptr, 1),
@@ -1613,10 +2584,10 @@ impl Model {
                 launch2(&kb.swiglu, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
                 tc.moe_f(fmt, false, ep_use, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
                 self.glin(&l.sd, b.sact.ptr, MOE_I, b.sd_out.ptr, D | crate::tc::BF16_OUT, m)?;
-                self.wb_moe_b(m, true)?;
+                self.wb_moe_b(m, true, false)?;
                 let nl = lrows.len();
                 if nl > 0 {
-                    self.hc_read_b(&mt.mixer, 0, m, false, true)?;
+                    self.hc_read_b(&mt.mixer, 0, m, false, true, false)?;
                     let (src, dst) = (b.mixed.ptr, b.lmx.ptr);
                     launch2(&kb.gather, ((D / 256) as u32, nl as u32), 256, 0, s, &mut args![src, p_lr, dst])?;
                     self.glin(&self.lm_head, b.lmx.ptr, D, b.logits.ptr, VOCAB, nl)?;
@@ -1701,6 +2672,41 @@ pub fn q4_chat_check(view: &str, path: &str) -> R<()> {
 }
 
 /// GPU oracle parity + boot benchmark against bench/sglang_oracle.json.
+/// FERRITE_HCX bit mask (prefill, rows >= 64), read once: 1 HC up + gate + mix with the normed tile prefetched
+/// (tc_mxf8_upmix_x1, used in tc.rs), 2 PLE apply with rows in parallel (kernels/hcx.cu). Default tc::HCX_DEFAULT.
+fn hcx() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_usize("FERRITE_HCX", HCX_DEFAULT) })
+}
+use crate::tc::HCX_DEFAULT;
+/// FERRITE_ATTNX bit mask (prefill attention, rows >= 64): 1 QSA selection staged in a shared-memory ring (attn_tc_direct_x2).
+fn attnx() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_usize("FERRITE_ATTNX", ATTNX_DEFAULT) })
+}
+const ATTNX_DEFAULT: usize = 3;
+/// sK 16384 + sV 16384 + sP 512 + sMax 128 + sSum 128 + sSel 128
+const ATTN_X2_SMEM: u32 = 33664;
+/// FERRITE_ATTN_ABL: measurement only (wrong outputs), parts of the prefill attention kernel switched off.
+fn attn_abl() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_usize("FERRITE_ATTN_ABL", 0) as i32 })
+}
+/// FERRITE_MEMX bit mask (prefill only), read once: 1 the write-back stores rinv [M][4] instead of normed and the HC GEMMs
+/// rebuild normed from h (hc_wb_rinv_b, gx_dense_xqh, tc_mxf8_upmix_x2).
+fn memx() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_usize("FERRITE_MEMX", MEMX_DEFAULT) })
+}
+const MEMX_DEFAULT: usize = 1;
+/// FERRITE_GDN_FAST bit mask, read once.
+fn gdn_fast() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_usize("FERRITE_GDN_FAST", GDN_FAST_DEFAULT) })
+}
+const GDN_FAST_DEFAULT: usize = 255;
+fn fnv_f32(h: &mut u64, v: &[f32]) { for x in v { for b in x.to_bits().to_le_bytes() { *h ^= b as u64; *h = h.wrapping_mul(0x100000001b3); } } }
+
 pub fn q4_oracle(view: &str, path: &str) -> R<()> {
     let t_boot = Instant::now();
     let cases = Json::parse(&std::fs::read_to_string(path)?)?;
@@ -1721,9 +2727,14 @@ pub fn q4_oracle(view: &str, path: &str) -> R<()> {
         m.reset_slot(0)?;
         let tp = Instant::now();
         let mut last_am = 0u32;
-        for c0 in (0..ids.len()).step_by(mmax) {
-            let c1 = (c0 + mmax).min(ids.len());
-            let rows: Vec<Row> = (c0..c1).map(|p| Row { slot: 0, tok: ids[p], pos: p, logits: p + 1 == ids.len() }).collect();
+        // FERRITE_ORACLE_DUP=1: prefill the same prompt into slots 0 and 1 in one pass (two segments per forward), then decode slot 0.
+        let dup = std::env::var("FERRITE_ORACLE_DUP").is_ok();
+        if dup { m.reset_slot(1)?; }
+        let step = if dup { mmax / 2 } else { mmax };
+        for c0 in (0..ids.len()).step_by(step) {
+            let c1 = (c0 + step).min(ids.len());
+            let mut rows: Vec<Row> = (c0..c1).map(|p| Row { slot: 0, tok: ids[p], pos: p, logits: p + 1 == ids.len() }).collect();
+            if dup { rows.extend((c0..c1).map(|p| Row { slot: 1, tok: ids[p], pos: p, logits: false })); }
             let r = m.forward(&rows)?;
             if let Some(x) = r.last() { last_am = x.1; }
         }
@@ -1735,8 +2746,11 @@ pub fn q4_oracle(view: &str, path: &str) -> R<()> {
         let mut clp_sum = 0.0f64;
         let mut clp_max = 0.0f64;
         let mut clp_n = 0usize;
+        let (mut h0, mut hall) = (0xcbf29ce484222325u64, 0xcbf29ce484222325u64);
         for gi in 0..gen.len() {
             let lg = m.logits_of(0)?;
+            if gi == 0 { fnv_f32(&mut h0, &lg); }
+            fnv_f32(&mut hall, &lg);
             let am = argmax(&lg) as u32;
             if last_am == am { head_eq += 1; }
             if am == gen[gi] { agree += 1; cagree += 1; } else if first_diff.is_none() { first_diff = Some((gi, am, gen[gi])); }
@@ -1755,7 +2769,7 @@ pub fn q4_oracle(view: &str, path: &str) -> R<()> {
             }
         }
         let tdec = td.elapsed().as_secs_f64();
-        println!("oracle {name:<12} prompt={:<5} prefill={:.0} tok/s | dec={:.1} tok/s | top1={cagree}/{} head_eq={head_eq}/{} first_diff={:?} | mean|dlp|={:.4} max={:.3}",
+        println!("oracle {name:<12} prompt={:<5} prefill={:.0} tok/s | dec={:.1} tok/s | top1={cagree}/{} head_eq={head_eq}/{} first_diff={:?} | mean|dlp|={:.4} max={:.3} | hash0={h0:016x} hashall={hall:016x}",
                  ids.len(), ids.len() as f64 / tpre, (gen.len().saturating_sub(1)) as f64 / tdec.max(1e-9),
                  gen.len(), gen.len(), first_diff, clp_sum / clp_n.max(1) as f64, clp_max);
     }
@@ -1775,6 +2789,47 @@ pub fn q4_oracle(view: &str, path: &str) -> R<()> {
         }
         println!("free-run short_math -> {:?}", tok.decode(&out));
     }
+    Ok(())
+}
+
+/// prefill-hash: exactness check for large-M prefill paths. Prefills FERRITE_PH_TOK (default 2 * mmax + 1161) pseudo-random
+/// tokens into slot 0 in mmax chunks (FERRITE_PH_DUP=1: the same rows into slot 1 in the same passes, mmax / 2 per slot),
+/// with logits on the last row of every chunk, then 4 single-row steps; prints one FNV hash per logits vector and a total.
+pub fn prefill_hash(view: &str) -> R<()> {
+    let mut m = Model::load(view)?;
+    let mmax = env_usize("FERRITE_MMAX", 4096);
+    let ntok = env_usize("FERRITE_PH_TOK", 2 * mmax + 1161);
+    let dup = env_usize("FERRITE_PH_DUP", 0) != 0;
+    let pos0 = env_usize("FERRITE_PH_POS", 0);
+    let maxpos = ((pos0 + ntok + 64 + 4095) / 4096) * 4096;
+    m.enable_batch(2, maxpos, mmax)?;
+    m.reset_slot(0)?;
+    if dup { m.reset_slot(1)?; }
+    let mut x = 0x9e3779b97f4a7c15u64;
+    let ids: Vec<u32> = (0..ntok + 4).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; 1000 + (x % 150000) as u32 }).collect();
+    let step = if dup { mmax / 2 } else { mmax };
+    let mut tot = 0xcbf29ce484222325u64;
+    let mut line = String::new();
+    let t = Instant::now();
+    for c0 in (0..ntok).step_by(step) {
+        let c1 = (c0 + step).min(ntok);
+        let mut rows: Vec<Row> = (c0..c1).map(|p| Row { slot: 0, tok: ids[p], pos: pos0 + p, logits: p + 1 == c1 }).collect();
+        if dup { rows.extend((c0..c1).map(|p| Row { slot: 1, tok: ids[p], pos: pos0 + p, logits: false })); }
+        m.forward(&rows)?;
+        let lg = m.logits_of(0)?;
+        let mut h = 0xcbf29ce484222325u64;
+        fnv_f32(&mut h, &lg); fnv_f32(&mut tot, &lg);
+        line += &format!(" {:08x}", (h >> 32) as u32);
+    }
+    let dt = t.elapsed().as_secs_f64();
+    for i in 0..4 {
+        m.forward(&[Row { slot: 0, tok: ids[ntok + i], pos: pos0 + ntok + i, logits: true }])?;
+        let lg = m.logits_of(0)?;
+        let mut h = 0xcbf29ce484222325u64;
+        fnv_f32(&mut h, &lg); fnv_f32(&mut tot, &lg);
+        line += &format!(" {:08x}", (h >> 32) as u32);
+    }
+    println!("prefill-hash tok={ntok} mmax={mmax} dup={} pos0={pos0} {:.0} tok/s: total={tot:016x} per-chunk{line}", dup as i32, ntok as f64 / dt);
     Ok(())
 }
 
@@ -1850,6 +2905,102 @@ pub fn bench_pass(view: &str) -> R<()> {
     Ok(())
 }
 
+/// head-err: FP4-vs-MX8 lm_head logit error and candidate-screen gaps on teacher-forced oracle rows (needs FERRITE_HEAD_FP4=1).
+pub fn head_err(view: &str, path: &str) -> R<()> {
+    let cases = Json::parse(&std::fs::read_to_string(path)?)?;
+    let mut m = Model::load(view)?;
+    m.enable_batch(1, 16384, 512)?;
+    let fp4 = m.lm_head_fp4.as_ref().ok_or("set FERRITE_HEAD_FP4=1")?.fmt;
+    let _ = fp4;
+    let (mut n, mut emax, mut esum) = (0usize, 0f32, 0f64);
+    let mut gaps: Vec<[f32; 6]> = vec![];
+    let mut miss = [0usize; 4];
+    for c in cases.as_arr().ok_or("array")? {
+        let ids: Vec<u32> = c.get("prompt_token_ids").unwrap().as_arr().unwrap().iter().map(|x| x.as_i64().unwrap() as u32).collect();
+        let gen: Vec<u32> = c.get("response_token_ids").unwrap().as_arr().unwrap().iter().map(|x| x.as_i64().unwrap() as u32).collect();
+        if ids.len() > 512 { continue; }
+        m.reset_slot(0)?;
+        let rows: Vec<Row> = ids.iter().enumerate().map(|(p, &t)| Row { slot: 0, tok: t, pos: p, logits: p + 1 == ids.len() }).collect();
+        m.forward(&rows)?;
+        for gi in 0..gen.len().min(96) {
+            m.ensure_exact_logits()?;
+            let ex: Vec<f32> = m.bat.as_ref().unwrap().b.logits.download_at(0, VOCAB)?;
+            {
+                let bt = m.bat.as_ref().unwrap(); let b = &bt.b;
+                m.glin(m.lm_head_fp4.as_ref().unwrap(), b.lmx.ptr, D, b.logits.ptr, VOCAB, 1)?;
+                m.s.sync()?;
+            }
+            let f4: Vec<f32> = m.bat.as_ref().unwrap().b.logits.download_at(0, VOCAB)?;
+            let mut e = 0f32;
+            for i in 0..VOCAB { let d = (ex[i] - f4[i]).abs(); if d > e { e = d; } esum += d as f64; }
+            emax = emax.max(e); n += 1;
+            let mut xi: Vec<usize> = (0..VOCAB).collect(); xi.sort_by(|&a, &b| ex[b].partial_cmp(&ex[a]).unwrap());
+            let mut fi: Vec<usize> = (0..VOCAB).collect(); fi.sort_by(|&a, &b| f4[b].partial_cmp(&f4[a]).unwrap());
+            // guards: exact k-th minus fp4 K-th (k=1/20, K=64/256); misses: exact top-k not inside fp4 top-K
+            gaps.push([e, ex[xi[0]] - f4[fi[63]], ex[xi[19]] - f4[fi[63]], ex[xi[0]] - f4[fi[255]], ex[xi[19]] - f4[fi[255]], ex[xi[0]] - ex[xi[1]]]);
+            for (j, (k, kk)) in [(1usize, 64usize), (20, 64), (1, 256), (20, 256)].iter().enumerate() {
+                if xi[..*k].iter().any(|t| !fi[..*kk].contains(t)) { miss[j] += 1; }
+            }
+            if gi + 1 < gen.len() { m.forward(&[Row { slot: 0, tok: gen[gi], pos: ids.len() + gi, logits: true }])?; }
+        }
+    }
+    println!("rows {n}: max |fp4 - mx8| logit error {emax:.3}, mean {:.4}", esum / (n * VOCAB) as f64);
+    for (j, name) in ["row max err", "e1 - f64", "e20 - f64", "e1 - f256", "e20 - f256", "e1 - e2"].iter().enumerate() {
+        let mut v: Vec<f32> = gaps.iter().map(|g| g[j]).collect(); v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("  {name:<12} min {:.3}  p1 {:.3}  p10 {:.3}  p50 {:.3}  max {:.3}", v[0], v[v.len() / 100], v[v.len() / 10], v[v.len() / 2], v[v.len() - 1]);
+    }
+    println!("  exact top-k outside fp4 top-K: (1,64) {} (20,64) {} (1,256) {} (20,256) {}", miss[0], miss[1], miss[2], miss[3]);
+    Ok(())
+}
+
+/// test-tk: in-pass exact top-64 (target_tk_hist / collect / rank) against a CPU sort, direct and CUDA-graphed, incl. heavy ties.
+pub fn test_tk() -> R<()> {
+    let _d = Device::open(0)?;
+    let m = Module::load(cuda::cubin("fwdb"))?;
+    let (fa, fh, fc, fr) = (m.func("argmax_b")?, m.func("target_tk_hist")?, m.func("target_tk_collect")?, m.func("target_tk_rank")?);
+    let s = Stream::new()?;
+    let nl = 5usize;
+    let mut rng = 0x1234_5678_9abc_def1u64;
+    let mut rnd = move || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 11) as f64 / (1u64 << 53) as f64 };
+    let z = |n: usize| -> R<DBuf> { let b = DBuf::new(n)?; b.zero()?; Ok(b) };
+    let (lg, am, hist, cnt, cv, ci, out) = (z(nl * VOCAB * 4)?, z(nl * 4)?, z(nl * 256 * 4)?, z(nl * 4)?, z(nl * 1024 * 4)?, z(nl * 1024 * 4)?, z(nl * 512)?);
+    let mut fails = 0;
+    for case in 0..6 {
+        let mut h = vec![0f32; nl * VOCAB];
+        for (i, v) in h.iter_mut().enumerate() {
+            let r = i / VOCAB;
+            // rows: gaussian-ish, peaked, coarse (many ties), flat (overflow -> marker)
+            let g = (rnd() + rnd() + rnd() + rnd() - 2.0) as f32 * 6.0;
+            *v = match (r + case) % 5 { 0 => g, 1 => g * 0.3 + if rnd() < 1e-4 { 25.0 } else { 0.0 }, 2 => (g * 2.0).round() / 2.0, 3 => 1.0, _ => g * 3.0 };
+        }
+        lg.upload(&h)?;
+        let (lp, v_, ap, nul, hp, cp, cvp, cip, oi, ov) = (lg.ptr, VOCAB as i32, am.ptr, 0u64, hist.ptr, cnt.ptr, cv.ptr, ci.ptr, out.ptr, out.ptr + (nl * 256) as u64);
+        let graphed = case % 2 == 1;
+        if graphed { s.begin_capture()?; }
+        launch(&fa, nl as u32, 1024, 0, &s, &mut args![lp, v_, ap, nul])?;
+        launch2(&fh, (32, nl as u32), 256, 0, &s, &mut args![lp, v_, ap, hp])?;
+        let kk = 64i32;
+        launch2(&fc, (32, nl as u32), 256, 0, &s, &mut args![lp, v_, ap, hp, cp, cvp, cip, kk])?;
+        launch(&fr, nl as u32, 1024, 0, &s, &mut args![cp, cvp, cip, hp, oi, ov, kk])?;
+        if graphed { let g = s.end_capture()?; s.launch_graph(&g)?; s.sync()?; s.launch_graph(&g)?; }
+        s.sync()?;
+        let hb: Vec<f32> = lg.download(nl * VOCAB)?;   // argmax_b rounds logits to bf16 in place
+        let ids: Vec<i32> = out.download(nl * 64)?;
+        let vals: Vec<f32> = out.download_at(nl * 64, nl * 64)?;
+        for r in 0..nl {
+            let row = &hb[r * VOCAB..(r + 1) * VOCAB];
+            let mut idx: Vec<usize> = (0..VOCAB).collect();
+            idx.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b)));
+            let flat = (r + case) % 5 == 3;
+            let ok = if flat { ids[r * 64] == -1 } else { (0..64).all(|k| ids[r * 64 + k] as usize == idx[k] && vals[r * 64 + k] == row[idx[k]]) };
+            if !ok { fails += 1; println!("case {case} row {r} (graphed={graphed}): MISMATCH got {:?} want {:?}", &ids[r * 64..r * 64 + 4], &idx[..4]); }
+        }
+    }
+    println!("TK TOP-64 TEST: {}", if fails == 0 { "PASS" } else { "FAIL" });
+    if fails > 0 { return Err("test-tk failed".into()); }
+    Ok(())
+}
+
 pub fn test_qsa() -> R<()> {
     let _d = Device::open(0)?;
     let m = Module::load(cuda::cubin("fwdb"))?;
@@ -1912,10 +3063,13 @@ pub fn test_dflash(view: &str, oracle_path: &str) -> R<()> {
             m.forward(&rows)?;
         }
         let mut ref_toks = vec![argmax(&m.logits_of(0)?) as u32];
+        let mut ref_margins = vec![0.0f32];
         for step in 0..63 {
             let prev = *ref_toks.last().unwrap();
             if prev == 248046 || prev == 248044 { break; }
             let r = m.forward(&[Row { slot: 0, tok: prev, pos: ids.len() + step, logits: true }])?;
+            let tk = m.topk64_of(0, 4)?;
+            ref_margins.push(tk[0].1 - tk[1].1);
             ref_toks.push(r[0].1);
         }
         // 2) Speculative DFlash2 greedy run (full 256 tokens)
@@ -1934,11 +3088,25 @@ pub fn test_dflash(view: &str, oracle_path: &str) -> R<()> {
         let (mut rounds, mut drafted, mut accepted) = (0u64, 0u64, 0u64);
         let (mut t_draft, mut t_ver, mut t_com, mut t_abs) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let t_all = Instant::now();
+        let chain_max = env_usize("FERRITE_DF_CHAIN", 0);
+        let chain_tau: f32 = std::env::var("FERRITE_DF_CHAIN_TAU").ok().and_then(|x| x.parse().ok()).unwrap_or(0.20);
+        let mut n_chains = 0u64;
         while gen.len() < max_gen && last_tok != 248046 && last_tok != 248044 {
             let td = Instant::now();
-            let df_out = m.dflash_draft(&[(0, pos, last_tok, 0.0, true)], &[], m.dflash_block_size())?;
-            t_draft += td.elapsed().as_secs_f64();
+            let df_out = m.dflash_draft(&[(0, pos, last_tok, 0.0, true, 1.0)], &[], m.dflash_block_size(), true)?;
             let mut drafts = df_out[0].0.clone();
+            let mut surv: f32 = df_out[0].2.iter().map(|a| a[0]).product();
+            for _step in 0..chain_max {
+                if surv < chain_tau || drafts.len() + bsz > 31 || gen.len() + 1 + drafts.len() >= max_gen { break; }
+                let anc2 = *drafts.last().unwrap();
+                let pos2 = pos + drafts.len();
+                let df2 = m.dflash_draft(&[(0, pos2, anc2, 0.0, true, 1.0)], &[], m.dflash_block_size(), true)?;
+                let s2: f32 = df2[0].2.iter().map(|a| a[0]).product();
+                drafts.extend_from_slice(&df2[0].0);
+                surv *= s2;
+                n_chains += 1;
+            }
+            t_draft += td.elapsed().as_secs_f64();
             let room = max_gen.saturating_sub(gen.len() + 1);
             drafts.truncate(room);
             let mut rows = Vec::with_capacity(1 + drafts.len());
@@ -1974,12 +3142,122 @@ pub fn test_dflash(view: &str, oracle_path: &str) -> R<()> {
         let n_check = ref_toks.len().min(gen.len());
         let match_n = (0..n_check).filter(|&i| ref_toks[i] == gen[i]).count();
         println!(
-            "dflash2(B={bsz}) {name:<10}: {} tok in {:.2} s = {:.1} tok/s | rounds={rounds} tok/rnd={:.2} acc={accepted}/{drafted} ({:.1}%) | ver={:.1}ms drf={:.1}ms com={:.1}ms abs={:.1}ms | greedy_parity={match_n}/{n_check}",
+            "dflash2(B={bsz},ch={chain_max}) {name:<10}: {} tok in {:.2} s = {:.1} tok/s | rounds={rounds} chains={n_chains} tok/rnd={:.2} acc={accepted}/{drafted} ({:.1}%) | ver={:.1}ms drf={:.1}ms com={:.1}ms abs={:.1}ms | greedy_parity={match_n}/{n_check}",
             gen.len(), wall, gen.len() as f64 / wall, gen.len() as f64 / rounds.max(1) as f64,
             100.0 * accepted as f64 / drafted.max(1) as f64,
             t_ver * 1e3 / rounds.max(1) as f64, t_draft * 1e3 / rounds.max(1) as f64,
             t_com * 1e3 / rounds.max(1) as f64, t_abs * 1e3 / rounds.max(1) as f64,
         );
+    }
+    Ok(())
+}
+
+/// test-tree: end-to-end greedy DDTree + TreeWY verification, exact parity check & speed benchmark on coding_256, prose_256, long_qsa.
+pub fn test_tree(view: &str, oracle_path: &str) -> R<()> {
+    std::env::set_var("FERRITE_SPEC", "dflash2");
+    let cases = Json::parse(&std::fs::read_to_string(oracle_path)?)?;
+    let mut m = Model::load(view)?;
+    let mmax = env_usize("FERRITE_MMAX", 512);
+    m.enable_batch(2, 16384, mmax)?;
+    let bsz = m.dflash_block_size();
+    let tree_b = env_usize("FERRITE_TREE_B", 12).clamp(2, crate::dflash::TREE_MAX);
+    for c in cases.as_arr().ok_or("array")? {
+        let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+        if name != "coding_256" && name != "prose_256" && name != "long_qsa" { continue; }
+        let ids: Vec<u32> = c.get("prompt_token_ids").unwrap().as_arr().unwrap().iter().map(|x| x.as_i64().unwrap() as u32).collect();
+        let max_gen = if name == "long_qsa" { 64usize } else { 256usize };
+        // 1) Non-speculative reference greedy run (first 64 tokens for exact parity check)
+        m.reset_slot(0)?;
+        for c0 in (0..ids.len()).step_by(mmax) {
+            let c1 = (c0 + mmax).min(ids.len());
+            let rows: Vec<Row> = (c0..c1).map(|p| Row { slot: 0, tok: ids[p], pos: p, logits: p + 1 == ids.len() }).collect();
+            m.forward(&rows)?;
+        }
+        let mut ref_toks = vec![argmax(&m.logits_of(0)?) as u32];
+        let mut ref_margins = vec![0.0f32];
+        for step in 0..63 {
+            let prev = *ref_toks.last().unwrap();
+            if prev == 248046 || prev == 248044 { break; }
+            let r = m.forward(&[Row { slot: 0, tok: prev, pos: ids.len() + step, logits: true }])?;
+            let tk = m.topk64_of(0, 4)?;
+            ref_margins.push(tk[0].1 - tk[1].1);
+            ref_toks.push(r[0].1);
+        }
+        // 2) DDTree + TreeWY speculative greedy run
+        m.reset_slot(0)?;
+        let mut last_tok = 0u32;
+        for c0 in (0..ids.len()).step_by(mmax) {
+            let c1 = (c0 + mmax).min(ids.len());
+            let rows: Vec<Row> = (c0..c1).map(|p| Row { slot: 0, tok: ids[p], pos: p, logits: p + 1 == ids.len() }).collect();
+            let res = m.forward(&rows)?;
+            let min_pos = ids.len().saturating_sub(2048);
+            let items: Vec<(i32, i32, i32)> = (0..rows.len())
+                .filter(|&i| c0 + i >= min_pos)
+                .map(|i| (i as i32, (c0 + i) as i32, 0)).collect();
+            if !items.is_empty() { m.dflash_absorb(&items)?; }
+            if let Some(&(_, t)) = res.first() { last_tok = t; }
+        }
+        let mut gen = vec![last_tok];
+        let mut pos = ids.len();
+        let (mut rounds, mut tot_emit, mut tot_branch_hits) = (0u64, 0u64, 0u64);
+        let (mut t_draft, mut t_ver, mut t_com, mut t_abs) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let t_all = Instant::now();
+        while gen.len() < max_gen && last_tok != 248046 && last_tok != 248044 {
+            let td = Instant::now();
+            let trees = m.dflash_draft_tree(&[(0, pos, last_tok, 0.0, true, 1.0)], bsz, tree_b, true)?;
+            t_draft += td.elapsed().as_secs_f64();
+            let tr = &trees[0];
+            let tv = Instant::now();
+            let am = m.forward_tree(0, pos, tr)?;
+            t_ver += tv.elapsed().as_secs_f64();
+            // Greedy tree walk: start at root u = 0; while some child v of u matches am[u], advance u = v!
+            let mut path = vec![0usize];
+            let mut emit = vec![];
+            let mut u = 0usize;
+            loop {
+                let target_tok = am[u];
+                emit.push(target_tok);
+                if gen.len() + emit.len() >= max_gen || target_tok == 248046 || target_tok == 248044 { break; }
+                // Find child v of u with toks[v] == target_tok
+                if let Some(v) = ((u + 1)..tr.n).find(|&c| tr.par[c] == u as i32 && tr.toks[c] == target_tok) {
+                    // Check if v was a non-first child (branch rescue!)
+                    if ((u + 1)..v).any(|c| tr.par[c] == u as i32) { tot_branch_hits += 1; }
+                    path.push(v);
+                    u = v;
+                } else {
+                    break;
+                }
+            }
+            let n_emit = emit.len();
+            tot_emit += n_emit as u64;
+            rounds += 1;
+            let tc0 = Instant::now();
+            m.commit_tree(0, pos, &path, &tr.toks)?;
+            t_com += tc0.elapsed().as_secs_f64();
+            let ta0 = Instant::now();
+            let items: Vec<(i32, i32, i32)> = path.iter().enumerate().map(|(j, &node)| (node as i32, (pos + j) as i32, 0)).collect();
+            m.dflash_absorb(&items)?;
+            t_abs += ta0.elapsed().as_secs_f64();
+            for &t in &emit {
+                gen.push(t);
+                last_tok = t;
+                pos += 1;
+                if t == 248046 || t == 248044 || gen.len() >= max_gen { break; }
+            }
+        }
+        let wall = t_all.elapsed().as_secs_f64();
+        let n_check = ref_toks.len().min(gen.len());
+        let match_n = (0..n_check).filter(|&i| ref_toks[i] == gen[i]).count();
+        println!(
+            "DDTree(B={bsz},T={tree_b}) {name:<10}: {} tok in {:.2} s = {:.1} tok/s | rounds={rounds} tok/rnd={:.2} branch_rescues={tot_branch_hits} | ver={:.1}ms drf={:.1}ms com={:.1}ms abs={:.1}ms | greedy_parity={match_n}/{n_check}",
+            gen.len(), wall, gen.len() as f64 / wall, tot_emit as f64 / rounds.max(1) as f64,
+            t_ver * 1e3 / rounds.max(1) as f64, t_draft * 1e3 / rounds.max(1) as f64,
+            t_com * 1e3 / rounds.max(1) as f64, t_abs * 1e3 / rounds.max(1) as f64,
+        );
+        if match_n < n_check {
+            let first = (0..n_check).find(|&i| ref_toks[i] != gen[i]).unwrap();
+            println!("  FIRST DIFF at {first}: ref={} got={} (ref_margin={:.4})", ref_toks[first], gen[first], ref_margins.get(first).copied().unwrap_or(-1.0));
+        }
     }
     Ok(())
 }

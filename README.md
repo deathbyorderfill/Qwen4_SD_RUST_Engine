@@ -127,6 +127,30 @@ FERRITE_MTP_COMPACT=1 \
 
 > **When to choose which:** Use **`FERRITE_SPEC=dflash2`** (default) for maximum single-stream throughput across 1k–262k contexts and temperature sampling. Use **`FERRITE_SPEC=mtp`** (`FERRITE_SPEC_K=3` or `5`) with the `2026-12-07` checkpoint for a self-contained single-checkpoint deployment with zero external drafter (or slightly higher mixed `CONC=8` throughput).
 
+## Decode-Path Updates (`2026-12-11`): Screened Head, Sampled Prompt-Lookup, In-Pass Top-K
+
+Three single-stream decode changes, all on by default. Measured over HTTP on one DGX Spark with `Dark-Frost-35B-NVFP4` + DFlash2 (`B=8`), single stream, same prompts and seeds before and after:
+
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| Greedy prose (512 out) | 83.6 tok/s | **86.9 tok/s** | `+3.9%` |
+| Greedy coding (512 out, warm) | 156.5 tok/s | **162.0 tok/s** | `+3.5%` |
+| Sampled general, `temp=1.0` high effort (8 x 1200 out) | 94.1 tok/s | **98.2 tok/s** | `+4.4%` |
+| Sampled general, `temp=0.6` high effort (8 x 1200 out) | 99.5 tok/s | **107.8 tok/s** | `+8.3%` |
+| Sampled file edit (rename), `temp=1.0` | 129.7 tok/s | **282.4 tok/s** | `2.18x` |
+| Sampled file edit (add doc comments), `temp=1.0` | 158.6 tok/s | **199.1 tok/s** | `+26%` |
+| Greedy file edit (rename) | 270.3 tok/s | **286.5 tok/s** | `+6.0%` |
+
+- **Screened `lm_head` (`FERRITE_HEAD2=1`)** ([src/model.rs](src/model.rs)): passes with up to `FERRITE_HEAD2_MAXNL=9` logit rows run the NVFP4 `lm_head` (the drafter's copy, no extra memory) as a screen, take the top 256 candidates per row, gather their MXFP8 rows and re-score them with the same kernel and summation order the full MXFP8 head uses (`Tc::dense_ks1`). The result is bit-identical to the full head whenever the margin check holds (exact top-1 minus FP4 256th >= `FERRITE_HEAD2_MARGIN_G=4.0`; for sampling, exact top-`k` minus FP4 256th >= `FERRITE_HEAD2_MARGIN_S=2.7`), and falls back to the full MXFP8 head otherwise (about 1% of sampled passes, ~0.02% of greedy passes). `head-err` reports the measured FP4-vs-MXFP8 logit error (max `1.80`) and the screen gaps (min `10.9` greedy, `3.16` top-20). Halves the `lm_head` traffic per pass (`508 -> 254 MiB`).
+- **Prompt-lookup drafts for sampled requests (`FERRITE_PLD_SAMPLED=1`)** ([src/engine.rs](src/engine.rs)): lookup drafts were greedy-only. For `temperature > 0` they are now verified as a one-hot proposal through the same exact rejection test as DFlash2 drafts (accept with probability `p(token)`, otherwise resample from `p` without it), so the output distribution is unchanged. A per-request acceptance EMA with exponential back-off (`FERRITE_PLD_MIN_EMA=2.0`) keeps it off text that does not copy.
+- **In-pass exact top-64** ([kernels/fwdb.cu](kernels/fwdb.cu), `target_tk_hist` / `target_tk_collect` / `target_tk_rank`): histogram select spread over all SMs, used by the screen and by sampled passes that cannot use it, replacing one GPU round trip per accepted token. `test-tk` checks it against a CPU sort.
+
+Greedy and seeded sampled outputs of the screened head and in-pass top-k are byte-identical to the previous build on the benchmark prompts (same response hashes), and `q4-oracle` is unchanged (`head_eq` 708/708).
+
+> **PDL note:** the three `target_tk_*` kernels use `PDL_WAIT` only. With `PDL_ENTRY` (early `launch_dependents`) on all three, `tk_collect` intermittently read an incomplete histogram (`test-tk` reproduces it by switching them back).
+
+Tested and not adopted: nucleus/temperature shaping of the DFlash2 draft distribution (`FERRITE_DF_QP`, `FERRITE_DF_QT`; off by default, within noise), `FERRITE_TC_BLOCKS` 48-384 (flat), and kernel-launch fusing (`launch-lat` measures ~0.3 us per empty graphed launch, so launch count is not the bottleneck).
+
 ## Native `H16-NVFP2-Dual-G8` (`FP2D8`) 2-Bit MoE Support
 
 `ferrite-qwen4` also includes native Blackwell CUDA kernels ([kernels/tcg.cu](kernels/tcg.cu), [kernels/fwdb.cu](kernels/fwdb.cu)) and automatic per-layer / per-projection shape detection ([src/model.rs](src/model.rs), [src/tc.rs](src/tc.rs)) for **`H16-NVFP2-Dual-G8` (`FP2D8`, `3.00 bpw`, `-33.3%` expert DRAM/VRAM)**:
@@ -155,3 +179,25 @@ python3 bench/bench_vs_sglang.py --url http://127.0.0.1:30000 --model qwen4
 ```
 
 Raw Base v6 measurements live in [bench/ferrite_v6_base_128k_262k.json](bench/ferrite_v6_base_128k_262k.json), [bench/gsm8k_150_v6.json](bench/gsm8k_150_v6.json), [bench/sglang_oracle.json](bench/sglang_oracle.json), and [bench/plot_base_benchmark.py](bench/plot_base_benchmark.py).
+
+## Negative Results (2026-12-11): Training-Free Loop Transformer, Thinking-Loop Guard
+
+Both are in the source as switches, off by default. Neither is recommended.
+
+**Loop** (`FERRITE_LOOP=a-b`, `FERRITE_LOOP_PASSES`, `FERRITE_LOOP_ALPHA`, `FERRITE_LOOP_GATE1`): re-runs layers `a..=b` per token with
+separate recurrent state / KV per pass. `GATE1` scales the first pass's update (0 = the unlooped model, 1 = full loop), a fixed-scalar
+stand-in for the learned per-token gates of GLM-5.4. Without training it only hurts, monotonically in the gate:
+
+| AIME-2024 x3 (greedy + 2 seeds), high thinking, 40k token limit | correct /90 | truncated | mean tokens |
+|---|---|---|---|
+| unlooped | 79 | 8 | 9,807 |
+| loop 16-23 x2, gate1 0.1 | 76 | 12 | 11,364 |
+| loop 16-23 x2, gate1 0.3 | 69 | 20 | 13,914 |
+| loop 16-23 x2, gate1 1.0 | 60 | 25 | 16,814 |
+
+Low thinking (16k limit): 69 -> 55; thinking off: 57 -> 38. GSM8K-200 greedy, thinking off: unlooped 98.0; 16-23 97.5; 20-23 96.0;
+4-11 96.0; 28-35 95.0; 12-27 92.0. Decode is ~16 % slower with 8 looped layers. A loop that helps needs continued training.
+
+**Thinking-loop guard** (`FERRITE_THINK_GUARD=1`, `FERRITE_THINK_GUARD_MIN`): bans the cycle-continuing token when the thinking block
+repeats verbatim (period >= 8, >= 3 copies), forces `</think>` on the third detection. Fired 7 times in 90 high-thinking AIME runs;
+75/90 vs 79/90 unguarded (noise). The model's long thoughts are not verbatim cycles, so there is nothing for it to catch.

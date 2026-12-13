@@ -1,0 +1,133 @@
+{
+  "label": "sglang_combo_b6",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "high",
+    "max_tokens": 16384
+  },
+  "single": {
+    "math_aime": {
+      "prompt_tokens": 86,
+      "completion_tokens": 1683,
+      "wall_s": 17.937,
+      "ttft_s": 0.101,
+      "decode_s": 17.836,
+      "e2e_tps": 93.83,
+      "decode_tps": 94.31,
+      "reasoning_chars": 1932,
+      "content_chars": 1872,
+      "finish_reason": "stop",
+      "tail": "\\beta_3)$.\n\n## Combining\n\n$$7 \\times 10 = 70.$$\n\n*Check example:* $(\\alpha,\\beta)=(0,3),(3,0),(4,3)$ gives $(a,b,c)=(125,\\,8,\\,1000)$: $\\mathrm{lcm}(125,8)=1000$, $\\mathrm{lcm}(8,1000)=2000$, $\\mathrm{lcm}(1000,125)=2000$. \u2713\n\n$$\\boxed{70}$$"
+    },
+    "coding_lsm": {
+      "prompt_tokens": 92,
+      "completion_tokens": 16384,
+      "wall_s": 248.661,
+      "ttft_s": 0.136,
+      "decode_s": 248.524,
+      "e2e_tps": 65.89,
+      "decode_tps": 65.92,
+      "reasoning_chars": 59252,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "tail": ""
+    },
+    "debug_concurrency": {
+      "prompt_tokens": 283,
+      "completion_tokens": 16384,
+      "wall_s": 283.955,
+      "ttft_s": 0.153,
+      "decode_s": 283.801,
+      "e2e_tps": 57.7,
+      "decode_tps": 57.73,
+      "reasoning_chars": 60324,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "tail": ""
+    },
+    "prose_consensus": {
+      "prompt_tokens": 82,
+      "completion_tokens": 11732,
+      "wall_s": 200.304,
+      "ttft_s": 0.137,
+      "decode_s": 200.168,
+      "e2e_tps": 58.57,
+      "decode_tps": 58.61,
+      "reasoning_chars": 30742,
+      "content_chars": 12410,
+      "finish_reason": "stop",
+      "tail": "ough Raft to amortize the 1.5 RTT cost.\n\nThe latency difference between Raft and EPaxos (~0.5 RTT for writes) is often less impactful than the read-path advantage Raft provides, especially for transactional workloads that read-before-write."
+    }
+  },
+  "batch_c4": {
+    "wall_s": 360.129,
+    "total_completion_tokens": 45878,
+    "agg_tps": 127.39,
+    "mean_per_req_e2e_tps": 46.14,
+    "runs": {
+      "c4_math": {
+        "prompt_tokens": 65,
+        "completion_tokens": 3575,
+        "wall_s": 64.18,
+        "ttft_s": 0.185,
+        "decode_s": 63.995,
+        "e2e_tps": 55.7,
+        "decode_tps": 55.85,
+        "reasoning_chars": 4732,
+        "content_chars": 3840,
+        "finish_reason": "stop",
+        "tail": "only** for $n = 1$ among all positive integers.\n\n*(Why the identity must fail for small $n$: $n=1$ is the only case where one of the two factors equals $1$, since $(n-1)^2+1 = 1 \\iff n = 1$. This is exactly the Sophie Germain obstruction.)*"
+      },
+      "c4_code_rust": {
+        "prompt_tokens": 61,
+        "completion_tokens": 16384,
+        "wall_s": 360.128,
+        "ttft_s": 0.183,
+        "decode_s": 359.944,
+        "e2e_tps": 45.49,
+        "decode_tps": 45.52,
+        "reasoning_chars": 58334,
+        "content_chars": 0,
+        "finish_reason": "length",
+        "tail": ""
+      },
+      "c4_systems": {
+        "prompt_tokens": 57,
+        "completion_tokens": 10830,
+        "wall_s": 303.291,
+        "ttft_s": 0.185,
+        "decode_s": 303.106,
+        "e2e_tps": 35.71,
+        "decode_tps": 35.73,
+        "reasoning_chars": 30004,
+        "content_chars": 10538,
+        "finish_reason": "stop",
+        "tail": "t before designing around it, and verify feature availability (`IORING_SETUP_*`, `DEFER_TASKRUN`, provided buffers) against your target kernel version \u2014 the API and its performance characteristics have changed substantially across releases."
+      },
+      "c4_algo": {
+        "prompt_tokens": 66,
+        "completion_tokens": 15089,
+        "wall_s": 316.592,
+        "ttft_s": 0.185,
+        "decode_s": 316.407,
+        "e2e_tps": 47.66,
+        "decode_tps": 47.69,
+        "reasoning_chars": 29844,
+        "content_chars": 18145,
+        "finish_reason": "stop",
+        "tail": "tives.** (i) Plane-sweep with a balanced BST of $y$-intervals: also $O(n\\log n)$ but with a much heavier constant and messier bookkeeping. (ii) Naive $O(n^2)$ \"active list\" sweep: simpler, still often fast in practice, but not $O(n\\log n)$."
+      }
+    }
+  },
+  "single_summary": {
+    "total_completion_tokens": 46183,
+    "total_wall_s": 750.857,
+    "weighted_decode_tps": 61.55,
+    "weighted_e2e_tps": 61.51,
+    "mean_decode_tps": 69.14,
+    "mean_e2e_tps": 69.0,
+    "mean_ttft_s": 0.132
+  }
+}

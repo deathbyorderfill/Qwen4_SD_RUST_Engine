@@ -56,6 +56,11 @@ fn set(m: &Json, k: &str, v: Json) -> Json {
     Json::Obj(o)
 }
 
+/// Thinking level for requests that set none: FERRITE_THINK (off/low/high/xhigh), default high.
+fn default_effort() -> &'static str {
+    match std::env::var("FERRITE_THINK").as_deref() { Ok("off") => "off", Ok("low") => "low", Ok("xhigh") => "xhigh", _ => "high" }
+}
+
 /// Normalize thinking controls per Qwen4ChatEncoder.normalize_thinking_controls.
 pub fn effective_effort(enable_thinking: Option<bool>, reasoning_effort: Option<&str>) -> Result<&'static str, String> {
     let re = match reasoning_effort {
@@ -68,7 +73,8 @@ pub fn effective_effort(enable_thinking: Option<bool>, reasoning_effort: Option<
         Some(other) => return Err(format!("unsupported reasoning_effort: {other}")),
     };
     match (enable_thinking, re) {
-        (None, None) | (Some(true), None) => Ok("high"),
+        (None, None) => Ok(default_effort()),
+        (Some(true), None) => Ok(match default_effort() { "off" => "high", e => e }),
         (None, Some(e)) => Ok(e),
         (Some(false), None) | (Some(false), Some("off")) => Ok("off"),
         (Some(true), Some(e)) if e != "off" => Ok(e),

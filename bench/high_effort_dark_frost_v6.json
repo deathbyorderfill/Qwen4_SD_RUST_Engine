@@ -1,0 +1,133 @@
+{
+  "label": "ferrite_v6_dark_frost_dflash2_b8",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "high",
+    "max_tokens": 16384
+  },
+  "single": {
+    "math_aime": {
+      "prompt_tokens": 86,
+      "completion_tokens": 2242,
+      "wall_s": 15.354,
+      "ttft_s": 0.082,
+      "decode_s": 15.272,
+      "e2e_tps": 146.02,
+      "decode_tps": 146.74,
+      "reasoning_chars": 3068,
+      "content_chars": 1889,
+      "finish_reason": "stop",
+      "tail": ")=1000$ \u2713, $\\text{lcm}(1000,2000)=2000$ \u2713, $\\text{lcm}(2000,4)=2000$ \u2713.\n\n$$\\boxed{70}$$"
+    },
+    "coding_lsm": {
+      "prompt_tokens": 92,
+      "completion_tokens": 16125,
+      "wall_s": 143.441,
+      "ttft_s": 0.087,
+      "decode_s": 143.354,
+      "e2e_tps": 112.42,
+      "decode_tps": 112.48,
+      "reasoning_chars": 42568,
+      "content_chars": 17992,
+      "finish_reason": "stop",
+      "tail": "es a consistent set of SSTables.\n- Tests cover tombstone semantics, scan correctness across memtable+SSTables, bloom no-false-negatives, WAL replay after an unclean shutdown, and compaction invariants (non-overlapping levels, tombstone GC)."
+    },
+    "debug_concurrency": {
+      "prompt_tokens": 283,
+      "completion_tokens": 16384,
+      "wall_s": 175.976,
+      "ttft_s": 0.133,
+      "decode_s": 175.843,
+      "e2e_tps": 93.1,
+      "decode_tps": 93.17,
+      "reasoning_chars": 54694,
+      "content_chars": 3434,
+      "finish_reason": "length",
+      "tail": " `h = head.load(relaxed)` \u2192 **0** | |\n| t1 | | `h = head.load(relaxed)` \u2192 **0** |\n| t2 | `if (h == tail.load())` \u2192 **false**"
+    },
+    "prose_consensus": {
+      "prompt_tokens": 82,
+      "completion_tokens": 2172,
+      "wall_s": 27.62,
+      "ttft_s": 0.083,
+      "decode_s": 27.537,
+      "e2e_tps": 78.64,
+      "decode_tps": 78.84,
+      "reasoning_chars": 81,
+      "content_chars": 9546,
+      "finish_reason": "stop",
+      "tail": "gle-key lookups (<5% cross-key transactions), you have excellent clock sync infrastructure, and you can tolerate occasional inconsistency during network blips. For general-purpose transactional KV, Raft remains the pragmatic winner in 2024."
+    }
+  },
+  "batch_c4": {
+    "wall_s": 208.675,
+    "total_completion_tokens": 31969,
+    "agg_tps": 153.2,
+    "mean_per_req_e2e_tps": 67.49,
+    "runs": {
+      "c4_math": {
+        "prompt_tokens": 65,
+        "completion_tokens": 3109,
+        "wall_s": 42.512,
+        "ttft_s": 0.346,
+        "decode_s": 42.166,
+        "e2e_tps": 73.13,
+        "decode_tps": 73.71,
+        "reasoning_chars": 4569,
+        "content_chars": 2639,
+        "finish_reason": "stop",
+        "tail": "**Conclusion:** There is no positive integer $n>1$ with $n^4+4$ prime \u2014 the factorization above proves compositeness for *all* $n\\ge 2$. (The only exception is $n=1$, where $1^4+4=5$ is prime, but $n=1$ is excluded by hypothesis.)"
+      },
+      "c4_code_rust": {
+        "prompt_tokens": 61,
+        "completion_tokens": 10650,
+        "wall_s": 138.862,
+        "ttft_s": 0.07,
+        "decode_s": 138.792,
+        "e2e_tps": 76.69,
+        "decode_tps": 76.73,
+        "reasoning_chars": 26964,
+        "content_chars": 7965,
+        "finish_reason": "stop",
+        "tail": "ey probing, but the clone cost is minor for typical use.\n- One caveat worth knowing: `get` returns `&mut V` tied to the whole cache's borrow, so you can't hold the reference while calling other cache methods \u2014 standard for this kind of API."
+      },
+      "c4_systems": {
+        "prompt_tokens": 57,
+        "completion_tokens": 1826,
+        "wall_s": 43.88,
+        "ttft_s": 0.278,
+        "decode_s": 43.602,
+        "e2e_tps": 41.61,
+        "decode_tps": 41.86,
+        "reasoning_chars": 776,
+        "content_chars": 7114,
+        "finish_reason": "stop",
+        "tail": " storage/networking stacks where registered buffers and linked operations provide tangible benefits. Always validate with `perf` and `io_uring`-aware profiling tools; misconfigured SQPOLL or missing barriers can make it *slower* than epoll."
+      },
+      "c4_algo": {
+        "prompt_tokens": 66,
+        "completion_tokens": 16384,
+        "wall_s": 208.672,
+        "ttft_s": 0.205,
+        "decode_s": 208.467,
+        "e2e_tps": 78.52,
+        "decode_tps": 78.59,
+        "reasoning_chars": 54514,
+        "content_chars": 2009,
+        "finish_reason": "length",
+        "tail": "own):\n\n```\nif [l,r) is disjoint with v:            return                      # do not pull\nif [l,r) contains v entirely:  cnt[v] += val;  (stop, do not descend)\nelse:  recurse into both children, then pull\npull:  cov[v] = (nr-nl)   if cnt"
+      }
+    }
+  },
+  "single_summary": {
+    "total_completion_tokens": 36923,
+    "total_wall_s": 362.391,
+    "weighted_decode_tps": 102.0,
+    "weighted_e2e_tps": 101.89,
+    "mean_decode_tps": 107.81,
+    "mean_e2e_tps": 107.55,
+    "mean_ttft_s": 0.096
+  }
+}
