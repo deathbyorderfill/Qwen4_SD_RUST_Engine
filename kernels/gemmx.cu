@@ -1006,3 +1006,136 @@ extern "C" __global__ void __launch_bounds__(128) gx_hc_fin_rinv(
     const float v = gx_bfr(gx_bfr(sv) / 4.0f);
     inj_out[(size_t)m * 4 + k] = gx_bfr(2.0f * gx_bfr(1.0f / (1.0f + __expf(-v))));
 }
+
+// ============================================================================================================
+// Fused Gate + Up + SiLU + NVFP4 Quantization MoE (eliminates gu_out [67 MB], swiglu, eact [34 MB], pack_nv4!)
+// Grid: (8, ny) x (256 * NWC). Each CTA computes 64 gate cols (warps 0..3) + 64 up cols (warps 4..7) sharing X.
+// Writes NVFP4 Xq_out [M][8][256] + Xs_out [M][8][32] directly for gx_moe down-projection (100% bit-identical!).
+// ============================================================================================================
+template <int NWC, int CT, int S>
+__device__ __forceinline__ void gx_moe_gu_sw_nv4_impl(
+        const GxExpPtr* __restrict__ ep, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs,
+        const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xs,
+        uint8_t* __restrict__ Xq_out, uint8_t* __restrict__ Xs_out, int pf, uint8_t* sm) {
+    if ((int)blockIdx.y >= *nexp) return;
+    using G = GxGeo<1, 8, NWC, CT>;
+    constexpr int TN = 128, TM = G::TM, NT = G::NT;
+    constexpr int K = GX_D, NIT = K / 256;
+    __shared__ int srow[TM], spr[TM];
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int e = ent[3 * blockIdx.y], start = ent[3 * blockIdx.y + 1], cnt = ent[3 * blockIdx.y + 2];
+    const int nb0 = (int)blockIdx.x * 64; // 0..448 in steps of 64 (8 blocks cover MOE_I = 512)
+    const GxExpPtr* E = ep + e;
+    const uint8_t* Wg = E->gc, *Sg = E->gs, *Wu = E->uc, *Su = E->us;
+    const float my_sc = ((warp % 8) < 4) ? E->wg : E->wu;
+    if (pf > 0 && (int)blockIdx.y + pf < *nexp) {
+        const int e2 = ent[3 * (blockIdx.y + pf)];
+        if (e2 != e) {
+            const GxExpPtr* E2 = ep + e2;
+            const uint8_t* wg2 = E2->gc + (size_t)nb0 * (K / 2);
+            const uint8_t* wu2 = E2->uc + (size_t)nb0 * (K / 2);
+            const uint8_t* sg2 = E2->gs + (size_t)nb0 * (K / 16);
+            const uint8_t* su2 = E2->us + (size_t)nb0 * (K / 16);
+            for (int i = tid; i < 64 * (K / 2) / 64; i += NT) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(wg2 + (size_t)i * 64));
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(wu2 + (size_t)i * 64));
+            }
+            for (int i = tid; i < 64 * (K / 16) / 64; i += NT) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(sg2 + (size_t)i * 64));
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(su2 + (size_t)i * 64));
+            }
+        }
+    }
+    for (int c0 = 0; c0 < cnt; c0 += TM) {
+        __syncthreads();
+        if (tid < TM) {
+            const int j = c0 + tid;
+            if (j < cnt) {
+                const int p = prs[start + j], row = p / GX_TOPK;
+                spr[tid] = p;
+                srow[tid] = row * (GX_D / 2);
+            } else { srow[tid] = -1; spr[tid] = -1; }
+        }
+        __syncthreads();
+        const int ntile = min(CT * NWC, (cnt - c0 + 7) / 8);
+        float acc[CT][4];
+#pragma unroll
+        for (int c = 0; c < CT; c++) { acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.f; }
+        auto stage = [&](int it, int b) {
+            uint8_t* base = sm + b * G::STB;
+            const int kb = it * GX_KB;
+            for (int i = tid; i < TN * 8; i += NT) {
+                const int r = i >> 3, ch = i & 7;
+                const uint8_t* Wsrc = (r < 64) ? Wg : Wu;
+                const int rr = nb0 + (r & 63);
+                gx_cp16(base + r * GX_RS + ch * 16, Wsrc + (size_t)rr * (K / 2) + kb + ch * 16, true);
+            }
+            for (int i = tid; i < ntile * 64; i += NT) {
+                const int tok = i >> 3, ch = i & 7, o = srow[tok];
+                gx_cp16(base + G::XOFF + tok * GX_RS + ch * 16, Xq + (size_t)(o >= 0 ? o : 0) + kb + ch * 16, o >= 0);
+            }
+            if (tid < TN) {
+                const uint8_t* Ssrc = (tid < 64) ? Sg : Su;
+                const int rr = nb0 + (tid & 63);
+                gx_cp16(base + G::WSOFF + tid * 16, Ssrc + (size_t)rr * (K / 16) + it * 16, true);
+            }
+            if (tid < ntile * 8) {
+                const int o = srow[tid];
+                gx_cp16(base + G::XSOFF + tid * 16, Xs + (size_t)((o >= 0 ? o : 0) >> 3) + it * 16, o >= 0);
+            }
+            gx_commit();
+        };
+#pragma unroll
+        for (int i = 0; i < S - 1; i++) { if (i < NIT) stage(i, i); else gx_commit(); }
+#pragma unroll 1
+        for (int it = 0; it < NIT; it++) {
+            gx_wait<S - 2>();
+            __syncthreads();
+            if (it + S - 1 < NIT) stage(it + S - 1, (it + S - 1) % S); else gx_commit();
+            gx_stage_mma<1, 8, NWC, CT>(sm + (it % S) * G::STB, acc, ntile);
+        }
+        gx_wait<0>();
+        __syncthreads();
+        float* sY = reinterpret_cast<float*>(sm);
+        gx_acc_to_smem<8, NWC, CT>(sY, acc, my_sc);
+        __syncthreads();
+        // Fused SiLU(gate) * up + NVFP4 quantization: 4 groups of 16 channels per token!
+        const int ng = ntile * 8 * 4;
+        for (int i = tid; i < ng; i += NT) {
+            const int lm = i >> 2, grp = i & 3, p = spr[lm];
+            if (p >= 0) {
+                const int row = p / GX_TOPK, k = p % GX_TOPK;
+                const float* gr = sY + lm * 128 + grp * 16;
+                const float* ur = gr + 64;
+                float v[16];
+                float am = 0.f;
+#pragma unroll
+                for (int j = 0; j < 16; j++) {
+                    const float gv = gx_bfr(gr[j]);
+                    const float uv = gx_bfr(ur[j]);
+                    const float yv = gx_bfr(gx_bfr(gv / (1.0f + expf(-gv))) * uv);
+                    v[j] = yv;
+                    am = fmaxf(am, fabsf(yv));
+                }
+                __nv_fp8_e4m3 sb(fminf(am * (1.0f / 6.0f), 448.0f));
+                const float sf = float(sb);
+                const float inv = sf > 0.f ? (1.0f / sf) : 0.f;
+                uint2 q;
+                q.x = gx_cvt_f32x8_e2m1x8(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv, v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+                q.y = gx_cvt_f32x8_e2m1x8(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv, v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+                const size_t qo = (size_t)row * (GX_ACT_TOT / 2) + (size_t)k * (GX_MOE_I / 2) + (size_t)(nb0 >> 1) + grp * 8;
+                const size_t so = (size_t)row * (GX_ACT_TOT / 16) + (size_t)k * (GX_MOE_I / 16) + (size_t)(nb0 >> 4) + grp;
+                *reinterpret_cast<uint2*>(Xq_out + qo) = q;
+                Xs_out[so] = sb.__x;
+            }
+        }
+    }
+}
+#define GXMOE_GUSW(NWC, CT, S) extern "C" __global__ void __launch_bounds__(256 * NWC) gx_moe_gu_sw_nv4_t##NWC##_c##CT##_s##S( \
+        const GxExpPtr* ep, const int* ent, const int* nexp, const int* prs, \
+        const uint8_t* Xq, const uint8_t* Xs, uint8_t* Xq_out, uint8_t* Xs_out, int pf) { \
+    PDL_ENTRY extern __shared__ __align__(16) uint8_t gsm[]; \
+    gx_moe_gu_sw_nv4_impl<NWC, CT, S>(ep, ent, nexp, prs, Xq, Xs, Xq_out, Xs_out, pf, gsm); }
+GXMOE_GUSW(1, 4, 2) GXMOE_GUSW(1, 8, 2) GXMOE_GUSW(2, 8, 2)
+
+

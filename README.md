@@ -13,34 +13,35 @@ Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at
 
 | Benchmark | Throughput |
 |---|---:|
-| **Cold Boot** | **~13.5 s** |
-| **`1k` coding** | **189.9 tok/s** (`196–220` fixed prompt) |
-| **`1k` prose** | **107.3 tok/s** (`109` fixed prompt) |
-| **`1k` editing** | **229.8 tok/s** (`240–243` fixed prompt) |
-| **`128k` coding** | **180.5 tok/s** (`185` fixed prompt) |
-| **`128k` prose** | **95.0 tok/s** (`102` fixed prompt) |
-| **`128k` editing** | **225.2 tok/s** (`209–210` fixed prompt) |
-| **`128k` prefill** | **6,095 tok/s** (`6,569` tok/s on 5.2k `long_qsa`) |
-| **`4-stream` aggregate** | **233.7 tok/s** |
-| **`8-stream` aggregate** | **289.4 tok/s** |
-| **AIME high-effort (`T=1.0, p=0.95, k=20`)** | **179.1 tok/s** |
+| **Cold Boot** | **~13.8 s** |
+| **`1k` coding** | **187.7 tok/s** (`195.1` `C=1`) |
+| **`1k` prose** | **112.3 tok/s** (`113.4` base) |
+| **`1k` editing** | **232.4 tok/s** |
+| **`128k` coding** | **187.0 tok/s** |
+| **`128k` prose** | **101.2 tok/s** |
+| **`128k` editing** | **223.6 tok/s** |
+| **`128k` prefill** | **6,396 tok/s** (`6,675` raw 4k chunk) |
+| **`4-stream` aggregate** | **237.1 tok/s** |
+| **`8-stream` aggregate** | **293.4 tok/s** |
+| **AIME high-effort (`T=1.0, p=0.95, k=20`)** | **187.2 tok/s** (`196.9` base, peak `211.6`) |
 
 ## Architecture & Key Optimizations
 
 - **Row-Shape-Invariant Decode & Determinism** ([src/tc.rs](src/tc.rs), [src/model.rs](src/model.rs), [kernels/fwdb.cu](kernels/fwdb.cu)):
   - Consistent kernel families across `1..31` verify rows (`FERRITE_ROWINV=1`), per-token FP16 GDN state rounding (`FERRITE_GDN_ROWROUND=1`), deterministic reductions (`FERRITE_MIXWB_DET=1`, `FERRITE_ATTN_UNION_DET=1`), and 8-slot ring-buffered pinned async staging (`FERRITE_CSEG_RING=8`).
-- **128B-Coalesced Small-M BF16-MMA & Zero-Spill Warp Kernels** ([kernels/tcg.cu](kernels/tcg.cu)):
-  - Double-buffered `cp.async.cg` SMEM-staged BF16-MMA (`tc_coal_dense`, `tc_coal_multi_mix`, `tc_coal_upmix`) for MXFP8/NVFP4/BF16 with bit-identical K-order to `warp_tile`.
+- **128B-Coalesced Small-M BF16-MMA & Zero-Spill Warp Kernels** ([kernels/tcg.cu](kernels/tcg.cu), [kernels/fwdb.cu](kernels/fwdb.cu)):
+  - Double-buffered `cp.async.cg` SMEM-staged BF16-MMA (`tc_coal_dense`, `tc_coal_multi_mix`, `tc_coal_upmix`) for MXFP8/NVFP4/Q2_G32/BF16 with bit-identical K-order to `warp_tile`.
+  - Fused `splitk_reduce_hc_act` on the decode `tc_coal_multi_mix` path eliminates 161 kernel launches per pass across all 81 HC layers (`hc.down` + `hc.inject` split-K reduce + `hc_act_b`, bit-exact).
   - Zero-spill 256B-coalesced `tc_warp_moe4_gu_sw_c8` and full-occupancy `tc_warp_multi_mix` (`9.2 KiB` SMEM, 32 warps/SM).
 - **Tensor Core DFlash2 Drafter** ([kernels/dflash.cu](kernels/dflash.cu), [src/dflash.rs](src/dflash.rs)):
   - Register-to-register `m16n8k16` FlashAttention (`df_attn_tc` / `df_attn_tc_sk`, `Bc=32`, `BMAX=8`, `cp.async`, 0 spills) keeps 128k draft latency at **`1.94 ms`** (matching 1k).
-  - 8-warp parallel `uint4` selector (`df_selector_walk` / `df_selector_tree`), 4096-token modulo ring KV cache (`160 MiB` for 8 slots), and 8-slot ring-buffered pinned H2D staging.
-- **BF16 Screened `lm_head` (`FERRITE_HEAD2=1`)** ([src/model.rs](src/model.rs), [kernels/fwdb.cu](kernels/fwdb.cu)):
-  - Screens with the drafter's NVFP4 `lm_head` into BF16 logits, selects top-256 candidates via vectorized `uint4` histogram kernels (`target_tk_hist_bf16` / `target_tk_collect_bf16`), and re-scores exactly against MXFP8 `lm_head` with automatic fallback on low margin.
+  - 8-warp parallel `uint4` selector (`df_selector_walk` / `df_selector_tree`, default `FERRITE_DF_SAMPLED_B=16`), 4096-token modulo ring KV cache (`160 MiB` for 8 slots), and 8-slot ring-buffered pinned H2D staging.
+- **Exact-Rescored 2-Bit `Q2_G32` Screened `lm_head` (`FERRITE_HEAD2=1`, `FERRITE_HEAD_Q2=1`)** ([kernels/tcg.cu](kernels/tcg.cu), [src/model.rs](src/model.rs), [kernels/fwdb.cu](kernels/fwdb.cu)):
+  - Quantizes `lm_head` at load time with 2-step Lloyd-Max MSE-optimal group-32 scales (`143 MB` total — 2× smaller than NVFP4 `286 MB`), screens top-256 candidates via pre-scaled `tc_coal_dense_f4_c{1,2,4}` into BF16 logits, and re-scores exactly against MXFP8 `lm_head` (`h2_rescore`) with exact `top_p` nucleus certification (`topk64_of_nuc`) and automatic fallback (`0/634` fallbacks on `test-rowseq`, `708/708` exact `head_eq`).
 - **Online Payoff Controller (`FERRITE_CTL=1`)** ([src/engine.rs](src/engine.rs)):
   - Learns verify pass latency by row count and per-confidence survival probabilities online to choose optimal chain length, Dual-SAM prompt lookup, and 0-TV DDTree + TreeWY tree sizing for both greedy and sampled streams.
-- **L2-Resident Prefill (`MMAX=4096`, `FERRITE_GX=6`)** ([kernels/gemmx.cu](kernels/gemmx.cu), [kernels/fwdb.cu](kernels/fwdb.cu)):
-  - Native MXFP8 128×128 MMA (`gx_dense`), fused `gx_dense_mix_wb` + 1024-row L2-resident Hyper-Connection strips, 5-barrier Schur-complement WY GDN prefill, and L2-pinned `attn_tc_qsa_union8`.
+- **L2-Resident Prefill (`MMAX=4096`, `FERRITE_GX=22`)** ([kernels/gemmx.cu](kernels/gemmx.cu), [kernels/fwdb.cu](kernels/fwdb.cu)):
+  - Native MXFP8/NVFP4 128×128 MMA (`gx_dense`), fused Gate+Up+SiLU+NVFP4 MoE (`gx_moe_gu_sw_nv4`), fused `gx_dense_mix_wb` + 1024-row L2-resident Hyper-Connection strips, 5-barrier Schur-complement WY GDN prefill, persistent-Q 0-spill FP8 TC QSA scorer (`qsa_score_tc_x`), 256-thread private-bank radix top-512 (`qsa_topk512_256_b`), and 0-spill parallel-softmax deterministic bitonic-sorted `attn_tc_qsa_union8`.
 
 ## Quickstart
 
