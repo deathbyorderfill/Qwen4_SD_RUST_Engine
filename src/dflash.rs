@@ -21,6 +21,7 @@ pub const DF_TOPK: usize = 16;
 pub const DF_TOPK_CH: usize = 32;
 pub const DF_RANK: usize = 256;
 pub const TREE_MAX: usize = 16;
+const DF_RING: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct DraftTree {
@@ -97,7 +98,9 @@ struct DfK {
     attn_sk: Func,
     attn_sk_red: Func,
     attn_blk6: Func,
-    attn_blk10: Func,
+    attn_blk6_sk: Func,
+    attn_tc: Func,
+    attn_tc_sk: Func,
     swiglu: Func,
     gather_pred: Func,
     topk16_p1: Func,
@@ -143,7 +146,10 @@ pub struct DFlash2 {
     ctx_k: DBuf,         // [mmax, 256] f32
     ctx_v: DBuf,         // [mmax, 256] f32
     ctx_meta: DBuf,      // [3*mmax] i32: idx, pos, slot
-    h_ctx_meta: Pinned,  // pinned host staging for ctx_meta
+    h_ctx_meta: Pinned,  // ring-buffered pinned host staging for ctx_meta (DF_RING slots)
+    ctx_meta_stride: usize,
+    ctx_meta_slot: usize,
+    use_attn_tc: bool,
     // Draft forward buffers (max_blk = nslot * 8 rows)
     max_blk: usize,
     x: DBuf,             // [max_blk, 2048] bf16
@@ -179,6 +185,8 @@ pub struct DFlash2 {
     // Layout (aligned to 64B): anchors [nslot] | temps [nslot] | greedy [nslot] | rpos [max_blk] | rslot [max_blk] | unif [max_blk]
     d_in: DBuf,
     h_in: Pinned,
+    in_stride: usize,
+    in_slot: usize,
     off_temps: usize,
     off_greedy: usize,
     off_rpos: usize,
@@ -223,7 +231,9 @@ impl DFlash2 {
             attn_sk: m.func("df_attn_sk")?,
             attn_sk_red: m.func("df_attn_sk_red")?,
             attn_blk6: m.func("df_attn_blk6")?,
-            attn_blk10: m.func("df_attn_blk10")?,
+            attn_blk6_sk: m.func("df_attn_blk6_sk")?,
+            attn_tc: m.func("df_attn_tc")?,
+            attn_tc_sk: m.func("df_attn_tc_sk")?,
             swiglu: m.func("df_swiglu")?,
             gather_pred: m.func("df_gather_pred")?,
             topk16_p1: m.func("df_topk16_p1")?,
@@ -288,7 +298,7 @@ impl DFlash2 {
             kc.push(z(nslot * kv_cap * 256 * 2)?);
             vc.push(z(nslot * kv_cap * 256 * 2)?);
         }
-        let max_blk = nslot * block_size.max(12);
+        let max_blk = nslot * block_size.max(TREE_MAX);
         let shift: usize = std::env::var("FERRITE_DF_TAP_SHIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let tap_layers = [19 + shift, 23 + shift, 27 + shift, 31 + shift, 35 + shift];
         let use_graph = env_bool("FERRITE_GRAPH", true) && std::env::var("FERRITE_PROF").is_err();
@@ -299,9 +309,11 @@ impl DFlash2 {
         let off_rslot = off_rpos + align64(max_blk * 4);
         let off_unif = off_rslot + align64(max_blk * 4);
         let off_topp = off_unif + align64(max_blk * 4);
-        let in_bytes = off_topp + align64(nslot * 4);
+        let in_bytes = align64(off_topp + align64(nslot * 4));
+        let ctx_meta_stride = align64(3 * mmax * 4 + 64);
+        let use_attn_tc = env_bool("FERRITE_DF_ATTN_TC", true);
         eprintln!(
-            "ferrite: DFlash2 loaded in {:.2} s (block_size={block_size}, fp4={fp4}, mx8={mx8}, head_fp4={head_fp4}, tap={:?}, kv_cap={kv_cap}, kv={:.0} MiB)",
+            "ferrite: DFlash2 loaded in {:.2} s (block_size={block_size}, fp4={fp4}, mx8={mx8}, head_fp4={head_fp4}, attn_tc={use_attn_tc}, tap={:?}, kv_cap={kv_cap}, kv={:.0} MiB)",
             t0.elapsed().as_secs_f64(),
             tap_layers,
             (DF_NL * 2 * nslot * kv_cap * 512) as f64 / 1048576.0
@@ -326,8 +338,11 @@ impl DFlash2 {
             ctx_h: z(mmax * DF_D * 2)?,
             ctx_k: z(mmax * 256 * 4)?,
             ctx_v: z(mmax * 256 * 4)?,
-            ctx_meta: z(3 * mmax * 4 + 64)?,
-            h_ctx_meta: Pinned::new(3 * mmax * 4 + 64)?,
+            ctx_meta: z(ctx_meta_stride)?,
+            h_ctx_meta: Pinned::new(DF_RING * ctx_meta_stride)?,
+            ctx_meta_stride,
+            ctx_meta_slot: 0,
+            use_attn_tc,
             max_blk,
             x: z(max_blk * DF_D * 2)?,
             res: z(max_blk * DF_D * 2)?,
@@ -367,7 +382,9 @@ impl DFlash2 {
             refine_max: std::env::var("FERRITE_DF_REFINE_MAX").ok().and_then(|x| x.parse().ok()).unwrap_or(5),
             tree_graphs: HashMap::new(),
             d_in: z(in_bytes)?,
-            h_in: Pinned::new(in_bytes)?,
+            h_in: Pinned::new(DF_RING * in_bytes)?,
+            in_stride: in_bytes,
+            in_slot: 0,
             off_temps, off_greedy, off_rpos, off_rslot, off_unif, off_topp,
             q_tscale: std::env::var("FERRITE_DF_QT").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0),
             q_topp: std::env::var("FERRITE_DF_QP").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0),
@@ -394,13 +411,15 @@ impl DFlash2 {
         if n == 0 { return Ok(()); }
         if n > self.mmax { return Err(format!("dflash absorb_ctx: {n} > mmax {}", self.mmax).into()); }
         unsafe {
-            let dst = std::slice::from_raw_parts_mut(self.h_ctx_meta.ptr as *mut i32, 3 * n);
+            let slot_ptr = self.h_ctx_meta.ptr.add(self.ctx_meta_slot * self.ctx_meta_stride);
+            self.ctx_meta_slot = (self.ctx_meta_slot + 1) % DF_RING;
+            let dst = std::slice::from_raw_parts_mut(slot_ptr as *mut i32, 3 * n);
             for (i, &(idx, pos, slot)) in items.iter().enumerate() {
                 dst[i] = idx;
                 dst[n + i] = pos;
                 dst[2 * n + i] = slot;
             }
-            cuda::htod_async(self.ctx_meta.ptr, self.h_ctx_meta.ptr, 3 * n * 4, s)?;
+            cuda::htod_async(self.ctx_meta.ptr, slot_ptr, 3 * n * 4, s)?;
         }
         let mp = self.ctx_meta.ptr;
         let (p_idx, p_pos, p_slot) = (mp, mp + (n * 4) as u64, mp + (2 * n * 4) as u64);
@@ -445,14 +464,15 @@ impl DFlash2 {
     ) -> R<Vec<(Vec<u32>, Vec<[u32; DF_TOPK]>, Vec<[f32; DF_TOPK]>)>> {
         let bs = reqs.len();
         if bs == 0 { return Ok(vec![]); }
-        let bsz = bsz_req.clamp(2, self.block_size);
+        let bsz = bsz_req.clamp(2, TREE_MAX.max(self.block_size));
         let npred = bsz - 1;
         let m = bs * bsz;
         let n_pred_tot = bs * npred;
         if m > self.max_blk { return Err(format!("dflash draft_blocks: {m} > max_blk {}", self.max_blk).into()); }
         let any_temp = reqs.iter().any(|r| !r.4);
         unsafe {
-            let base = self.h_in.ptr;
+            let base = self.h_in.ptr.add(self.in_slot * self.in_stride);
+            self.in_slot = (self.in_slot + 1) % DF_RING;
             let p_anc = std::slice::from_raw_parts_mut(base as *mut i32, bs);
             let p_tmp = std::slice::from_raw_parts_mut(base.add(self.off_temps) as *mut f32, bs);
             let p_grd = std::slice::from_raw_parts_mut(base.add(self.off_greedy) as *mut i32, bs);
@@ -528,16 +548,26 @@ impl DFlash2 {
                 l2(&self.k.attn_prep, (18, mm), 128, s, &mut args![dq, dk, dv, qn, kn, ifr, rpos_p, rslot_p, kv_cap_, qo, kc, vc])?;
                 let ta0 = if df_prof { s.sync()?; Instant::now() } else { t_p0 };
                 let aout = self.aout.ptr;
-                if m <= 16 {
-                    let tmp_p = self.df_logits.ptr;
-                    let ns = 4i32;
-                    unsafe { self.k.attn_sk.launch((2, mm, ns as u32), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, tmp_p])?; }
-                    l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
-                } else if bs >= 8 && bsz <= 10 {
-                    let f = if bsz <= 6 { &self.k.attn_blk6 } else { &self.k.attn_blk10 };
-                    l2(f, (2, bs as u32), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?;
+                if self.use_attn_tc {
+                    let nch = ((bsz + 7) / 8) as u32;
+                    if bs <= 8 {
+                        let tmp_p = self.df_logits.ptr;
+                        let ns: i32 = if bs == 1 { (24 / (nch as i32)).max(8) } else if bs <= 4 { 8 } else { 4 };
+                        unsafe { self.k.attn_tc_sk.launch((2, (bs as u32) * nch, ns as u32), (128, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, tmp_p])?; }
+                        l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
+                    } else {
+                        unsafe { self.k.attn_tc.launch((2, bs as u32, nch), (128, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?; }
+                    }
                 } else {
-                    l2(&self.k.attn, (2, mm), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, aout])?;
+                    let nch = ((bsz + 5) / 6) as u32;
+                    if bs <= 4 {
+                        let tmp_p = self.df_logits.ptr;
+                        let ns: i32 = if bs == 1 { 8 } else { 4 };
+                        unsafe { self.k.attn_blk6_sk.launch((2, (bs as u32) * nch, ns as u32), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, tmp_p])?; }
+                        l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
+                    } else {
+                        unsafe { self.k.attn_blk6.launch((2, bs as u32, nch), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?; }
+                    }
                 }
                 if df_prof { s.sync()?; t_attn += ta0.elapsed().as_secs_f64(); }
                 tc.dense(l.o.fmt, l.o.w, l.o.sc, l.o.ws2, aout, DF_D, self.proj_f32.ptr, DF_D, DF_D, DF_D, m, cap_m, skp, s)?;
@@ -589,7 +619,7 @@ impl DFlash2 {
             if df_prof {
                 s.sync()?;
                 let t_sel = tsel0.elapsed().as_secs_f64();
-                if bs >= 32 {
+                if bs == 1 || bs >= 32 {
                     eprintln!("df-prof bs={bs} B={bsz} sub={use_sub} (V={lm_n}): lay={:.2}ms attn={:.2}ms head={:.2}ms topk={:.2}ms sel={:.2}ms tot={:.2}ms",
                         t_lay*1e3, t_attn*1e3, t_head*1e3, t_tk*1e3, t_sel*1e3, (t_lay+t_attn+t_head+t_tk+t_sel)*1e3);
                 }
@@ -649,14 +679,15 @@ impl DFlash2 {
     ) -> R<Vec<DraftTree>> {
         let bs = reqs.len();
         if bs == 0 { return Ok(vec![]); }
-        let bsz = bsz_req.clamp(2, self.block_size);
+        let bsz = bsz_req.clamp(2, TREE_MAX.max(self.block_size));
         let tb = tree_b.clamp(2, TREE_MAX);
         let npred = bsz - 1;
         let m = bs * bsz;
         let n_pred_tot = bs * npred;
         if m > self.max_blk { return Err(format!("dflash draft_tree: {m} > max_blk {}", self.max_blk).into()); }
         unsafe {
-            let base = self.h_in.ptr;
+            let base = self.h_in.ptr.add(self.in_slot * self.in_stride);
+            self.in_slot = (self.in_slot + 1) % DF_RING;
             let p_anc = std::slice::from_raw_parts_mut(base as *mut i32, bs);
             let p_tmp = std::slice::from_raw_parts_mut(base.add(self.off_temps) as *mut f32, bs);
             let p_grd = std::slice::from_raw_parts_mut(base.add(self.off_greedy) as *mut i32, bs);
@@ -718,16 +749,26 @@ impl DFlash2 {
                 let (dq, dk, dv, qn, kn, qo, kc, vc) = (self.dq.ptr, self.dk.ptr, self.dv.ptr, l.qn, l.kn, self.qout.ptr, self.kc[li].ptr, self.vc[li].ptr);
                 l2(&self.k.attn_prep, (18, mm), 128, s, &mut args![dq, dk, dv, qn, kn, ifr, rpos_p, rslot_p, kv_cap_, qo, kc, vc])?;
                 let aout = self.aout.ptr;
-                if m <= 16 {
-                    let tmp_p = self.df_logits.ptr;
-                    let ns = 4i32;
-                    unsafe { self.k.attn_sk.launch((2, mm, ns as u32), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, tmp_p])?; }
-                    l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
-                } else if bs >= 8 && bsz <= 10 {
-                    let f = if bsz <= 6 { &self.k.attn_blk6 } else { &self.k.attn_blk10 };
-                    l2(f, (2, bs as u32), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?;
+                if self.use_attn_tc {
+                    let nch = ((bsz + 7) / 8) as u32;
+                    if bs <= 8 {
+                        let tmp_p = self.df_logits.ptr;
+                        let ns: i32 = if bs == 1 { (24 / (nch as i32)).max(8) } else if bs <= 4 { 8 } else { 4 };
+                        unsafe { self.k.attn_tc_sk.launch((2, (bs as u32) * nch, ns as u32), (128, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, tmp_p])?; }
+                        l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
+                    } else {
+                        unsafe { self.k.attn_tc.launch((2, bs as u32, nch), (128, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?; }
+                    }
                 } else {
-                    l2(&self.k.attn, (2, mm), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, aout])?;
+                    let nch = ((bsz + 5) / 6) as u32;
+                    if bs <= 4 {
+                        let tmp_p = self.df_logits.ptr;
+                        let ns: i32 = if bs == 1 { 8 } else { 4 };
+                        unsafe { self.k.attn_blk6_sk.launch((2, (bs as u32) * nch, ns as u32), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, tmp_p])?; }
+                        l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
+                    } else {
+                        unsafe { self.k.attn_blk6.launch((2, bs as u32, nch), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?; }
+                    }
                 }
                 tc.dense(l.o.fmt, l.o.w, l.o.sc, l.o.ws2, aout, DF_D, self.proj_f32.ptr, DF_D, DF_D, DF_D, m, cap_m, skp, s)?;
                 let (pf_p, s1, f1) = (self.proj_f32.ptr, 1i32, 1i32);

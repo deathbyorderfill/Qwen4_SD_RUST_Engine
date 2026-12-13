@@ -94,10 +94,20 @@ pub struct Tc {
     mx8_mma_min: usize,
     moe_nvf4_mma: bool,
     warp_maxm: usize,
+    /// Row-shape-invariant decode (FERRITE_ROWINV): a network GEMM stage uses ONE kernel family for every pass of < 32 rows, so
+    /// a row's result does not depend on how many rows share the pass. Class 1 stages (GDN / attention projections, router, PLE)
+    /// stay on the streaming warp kernels up to warp_w_maxm rows; class 2 stages (HC down, mixer out, shared down, exact head)
+    /// use the tensor-core kernels from 1 row (warp_t_maxm = 0). Class 0 (FP4 head screen, drafter) keeps warp_maxm.
+    warp_w_maxm: usize,
+    warp_t_maxm: usize,
+    warp_sub: usize,
+    pub cls: std::cell::Cell<u8>,
     warp_moe_maxm: usize,
     warp_moe_dn_maxm: usize,
     csm_mx8_min: usize,
     csm_mx8_max: usize,
+    csm_b64: bool,
+    coal_dense: bool,
     pub gx: Gx,
 }
 
@@ -144,7 +154,9 @@ impl Gx {
         for pd in [0, 2, 4, 8] { names.push(format!("gx_dense_xq_r16_t1_c8_p{pd}")); }
         names.push("gx_dense_xqh_r16_t1_c8".into());
         names.push("gx_dense_xqh_r8_t1_c4".into());
+        names.push("gx_dense_xqh_r4_t1_c2".into());
         names.push("gx_dense_mix_wb_f3".into());
+        names.push("gx_dense_mix_wb_f1".into());
         names.push("gx_hc_fin_rinv".into());
         for n in names {
             let fx = m.func(&n)?;
@@ -227,6 +239,15 @@ impl Gx {
     }
     /// FERRITE_MEMX bit 1: dense_xq whose activation is rebuilt from h [m][k] (bf16), rinv [m][4] and the norm weights nw [k]
     pub fn dense_xqh(&self, mats: &[(u64, u64, f32, usize, u64, usize)], h: u64, rinv: u64, nw: u64, k: usize, m: usize, s: &Stream) -> R<()> {
+        if m <= 768 {
+            let (tn, tm) = (64, 16);
+            let (a, b0) = Self::gx_args(mats, tn);
+            let f = &self.f["gx_dense_xqh_r4_t1_c2"];
+            let sm = (2 * Self::stage_bytes(3, tn, tm)).max(tm * tn * 4) + 512 + tm * 16;
+            let (k_, m_) = (k as i32, m as i32);
+            unsafe { f.launch((((m + tm - 1) / tm) as u32, b0 as u32, 1), (128, 1, 1), sm as u32, s.s, &mut args![a, h, rinv, nw, k_, m_])?; }
+            return Ok(());
+        }
         if m <= 2048 || env_bool("FERRITE_HC_XQH8", true) {
             let (tn, tm) = (128, 32);
             let (a, b0) = Self::gx_args(mats, tn);
@@ -244,15 +265,16 @@ impl Gx {
         unsafe { f.launch((((m + tm - 1) / tm) as u32, b0 as u32, 1), (512, 1, 1), sm as u32, s.s, &mut args![a, h, rinv, nw, k_, m_])?; }
         Ok(())
     }
-    /// Fused MXFP8 mix_out GEMM + HC branch writeback + RMSNorm rinv & next_inj (zero branch DRAM traffic!)
+    /// Fused MXFP8 (fl=3) or NVFP4 (fl=1) mix_out GEMM + HC branch writeback + RMSNorm rinv & next_inj (zero branch DRAM traffic!)
     #[allow(clippy::too_many_arguments)]
-    pub fn dense_mix_wb(&self, w: u64, ws: u64, ws2: f32, xq: u64, xs: u64, k: usize, m: usize,
+    pub fn dense_mix_wb(&self, fl: usize, w: u64, ws: u64, ws2: f32, xq: u64, xs: u64, k: usize, m: usize,
                         h: u64, prev_inj: u64, nw: u64, inj_w: u64, rinv_out: u64, inj_out: u64, s: &Stream) -> R<()> {
-        let ss_ia = self.buf(4, m * 20 * 4, s)?;
-        cuda::zero_async(ss_ia, m * 20 * 4, s)?;
-        let f = &self.f["gx_dense_mix_wb_f3"];
-        let sm = (2 * Self::stage_bytes(3, 128, 128)).max(128 * 128 * 4);
-        let (k_, m_) = (k as i32, m as i32);
+        let det = env_bool("FERRITE_MIXWB_DET", true);
+        let ss_ia = self.buf(4, m * 20 * 4 * if det { 16 } else { 1 }, s)?;
+        if !det { cuda::zero_async(ss_ia, m * 20 * 4, s)?; }
+        let f = &self.f[if fl == 1 { "gx_dense_mix_wb_f1" } else { "gx_dense_mix_wb_f3" }];
+        let sm = (2 * Self::stage_bytes(fl, 128, 128)).max(128 * 128 * 4);
+        let (k_, m_) = (k as i32, m as i32 | if det { 1 << 30 } else { 0 });
         unsafe { f.launch((((m + 127) / 128) as u32, (2048 / 128) as u32, 1), (256, 1, 1), sm as u32, s.s,
             &mut args![w, ws, ws2, xq, xs, k_, m_, h, prev_inj, nw, inj_w, ss_ia])?; }
         let fin = &self.f["gx_hc_fin_rinv"];
@@ -309,6 +331,9 @@ fn pmoe4_nv_smem(st: usize) -> usize {
     // BR=128, WRB=64, SRB=8, TOK=32, XQS=72 -> 8192 + 1024 + 2304 + 256 = 11776 B/stage
     st * (128 * 64 + 128 * 8 + 32 * 72 + 32 * 8)
 }
+/// FERRITE_ROWINV (default 1): row-shape-invariant decode numerics; 0 = the previous kernel selection by row count.
+pub fn rowinv() -> bool { env_bool("FERRITE_ROWINV", true) }
+fn warp_mb(m: usize) -> usize { if m <= 1 { 1 } else if m <= 4 { 4 } else if m <= 8 { 8 } else if m <= 12 { 12 } else if m <= 16 { 16 } else if m <= 24 { 24 } else { 32 } }
 fn ct_of(m: usize) -> usize { if m <= 8 { 1 } else if m <= 16 { 2 } else if m <= 32 { 4 } else { 8 } }
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
@@ -365,10 +390,10 @@ impl Tc {
                 }
             }
         }
-        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2"] {
+        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2"] {
             f.insert(n.into(), m.func(n)?);
         }
-        for mm in [1usize, 4, 8, 12, 16] {
+        for mm in [1usize, 4, 8, 12, 16, 24, 32] {
             let nm = format!("tc_warp_multi_mix_m{mm}"); f.insert(nm.clone(), m.func(&nm)?);
             for fm in [0usize, 1, 3] {
                 let nd = format!("tc_warp_dense_f{fm}_m{mm}"); f.insert(nd.clone(), m.func(&nd)?);
@@ -378,6 +403,13 @@ impl Tc {
             let nm = format!("tc_multi_mix_r32_c{ct}"); f.insert(nm.clone(), m.func(&nm)?);
             for fm in [0usize, 3] {
                 let nu = format!("tc_upmix_f{fm}_c{ct}"); f.insert(nu.clone(), m.func(&nu)?);
+            }
+        }
+        for ct in [1usize, 2, 4] {
+            let nm = format!("tc_coal_multi_mix_c{ct}"); f.insert(nm.clone(), m.func(&nm)?);
+            let nu = format!("tc_coal_upmix_f3_c{ct}"); f.insert(nu.clone(), m.func(&nu)?);
+            for fm in [0usize, 1, 3] {
+                let nd = format!("tc_coal_dense_f{fm}_c{ct}"); f.insert(nd.clone(), m.func(&nd)?);
             }
         }
         for gu in [0, 1] {
@@ -439,14 +471,23 @@ impl Tc {
             mx8_mma_min: if env_bool("FERRITE_MX8_MMA", true) { env_usize("FERRITE_MX8_MMA_MIN", 32) } else { usize::MAX },
             moe_nvf4_mma: env_bool("FERRITE_MOE_NVF4_MMA", true),
             warp_maxm: env_usize("FERRITE_WARP_MAXM", 6),
-            warp_moe_maxm: env_usize("FERRITE_WARP_MOE_MAXM", 16),
-            warp_moe_dn_maxm: env_usize("FERRITE_WARP_MOE_DN_MAXM", 1),
-            csm_mx8_min: env_usize("FERRITE_CSM_MX8_MIN", 7),
+            warp_w_maxm: env_usize("FERRITE_WARP_W_MAXM", if rowinv() { 31 } else { env_usize("FERRITE_WARP_MAXM", 6) }).min(32),
+            warp_t_maxm: env_usize("FERRITE_WARP_T_MAXM", if rowinv() { 0 } else { env_usize("FERRITE_WARP_MAXM", 6) }).min(32),
+            warp_sub: env_usize("FERRITE_WARP_SUB", if rowinv() { 8 } else { 32 }).clamp(1, 32),
+            cls: std::cell::Cell::new(0),
+            warp_moe_maxm: env_usize("FERRITE_WARP_MOE_MAXM", if rowinv() { 31 } else { 16 }),
+            warp_moe_dn_maxm: env_usize("FERRITE_WARP_MOE_DN_MAXM", if rowinv() { 0 } else { 1 }),
+            // 17 = CSM kernels off: on GB10 the plain small-M path is 2-3 ms per pass faster for 7..16 rows (single-slot verify
+            // 8 rows 25.2 -> 22.4 ms, 8 slots x 1 row 28.8 -> 26.6 ms; measured 2026-12-13). 7 restores them.
+            csm_mx8_min: env_usize("FERRITE_CSM_MX8_MIN", 17),
             csm_mx8_max: env_usize("FERRITE_CSM_MX8_MAX", 16),
+            csm_b64: env_bool("FERRITE_CSM_B64", false),
+            coal_dense: env_bool("FERRITE_COAL_DENSE", true),
             gx: Gx::load()?,
         })
     }
 
+    fn wmax(&self) -> usize { match self.cls.get() { 1 => self.warp_w_maxm, 2 => self.warp_t_maxm, _ => self.warp_maxm } }
     pub fn plan(&self, fmt: usize, n: usize, k: usize, cap_m: usize) -> (usize, usize) {
         self.plan_m(fmt, n, k, 1, cap_m, false)
     }
@@ -472,30 +513,38 @@ impl Tc {
 
     pub fn dense(&self, fmt: usize, w: u64, ws: u64, ws2: f32, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, k: usize, m: usize, cap_m: usize,
                  skp: u64, s: &Stream) -> R<()> {
-        if m <= self.warp_maxm && n >= 384 && k % 512 == 0 && (fmt == MX8 || fmt == FP4 || fmt == BF16) {
+        if m > self.warp_sub && m <= self.wmax() && n >= 384 && k % 512 == 0 && (fmt == MX8 || fmt == FP4 || fmt == BF16) {
+            return self.multi_mix_warp(&[(fmt, w, ws, ws2, n, y, ldy)], x, ldx, k, m, skp, s);
+        }
+        if m <= self.wmax() && n >= 384 && k % 512 == 0 && (fmt == MX8 || fmt == FP4 || fmt == BF16) {
             let nb = (n + 7) / 8;
-            let mb = if m <= 1 { 1 } else if m <= 4 { 4 } else if m <= 8 { 8 } else if m <= 12 { 12 } else { 16 };
+            let mb = warp_mb(m);
             let f = &self.f[&format!("tc_warp_dense_f{fmt}_m{mb}")];
             let (ldx_, ldy_, n_, k_, m_) = (ldx as i32, enc_ldy(ldy), n as i32, k as i32, m as i32);
             unsafe { f.launch((nb as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![w, ws, ws2, x, ldx_, y, ldy_, n_, k_, m_])?; }
             return Ok(());
         }
         if (fmt == MX8 || fmt == FP4) && n >= 384 && m >= self.csm_mx8_min && m <= self.csm_mx8_max && k % 128 == 0 {
-            let nb = (n + 31) / 32;
+            let b64 = fmt == MX8 && self.csm_b64 && n >= 512;
+            let br = if b64 { 64 } else { 32 };
+            let nb = (n + br - 1) / br;
             let mut ks = 1usize;
             if nb < 48 {
                 let kchunks = k / 128;
-                for c in [2usize, 4, 8] {
+                for c in [2usize, 4, 8, 16] {
                     if kchunks % c == 0 && c * m * n * 4 <= self.skp_bytes / 4 {
                         ks = c;
                         if nb * ks >= 64 { break; }
                     }
                 }
             }
-            let f = &self.f[if fmt == MX8 { if m <= 8 { "tc_csm_mx8_c1" } else { "tc_csm_mx8_c2" } } else { if m <= 8 { "tc_csm_fp4_c1" } else { "tc_csm_fp4_c2" } }];
+            let f = &self.f[if fmt == MX8 {
+                if b64 { if m <= 8 { "tc_csm_mx8_b64_c1" } else { "tc_csm_mx8_b64_c2" } }
+                else { if m <= 8 { "tc_csm_mx8_c1" } else { "tc_csm_mx8_c2" } }
+            } else { if m <= 8 { "tc_csm_fp4_c1" } else { "tc_csm_fp4_c2" } }];
             let yy = if ks > 1 { skp } else { y };
             let (ldx_, ldy_, n_, k_, m_) = (ldx as i32, if ks > 1 { n as i32 } else { enc_ldy(ldy) }, n as i32, k as i32, m as i32);
-            unsafe { f.launch((nb as u32, ks as u32, 1), (64, 1, 1), 0, s.s, &mut args![w, ws, ws2, x, ldx_, yy, ldy_, n_, k_, m_])?; }
+            unsafe { f.launch((nb as u32, ks as u32, 1), (if b64 { 128 } else { 64 }, 1, 1), 0, s.s, &mut args![w, ws, ws2, x, ldx_, yy, ldy_, n_, k_, m_])?; }
             if ks > 1 {
                 let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, enc_ldy(ldy));
                 unsafe { self.skred.launch((((m * n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![skp, ks_, m_, n_, y, ldy_, ws2])?; }
@@ -531,6 +580,8 @@ impl Tc {
             return Ok(());
         }
         let ct = ct_of(m);
+        let coal_bk = match fmt { FP4 => 256, MX8 => 128, _ => 64 };
+        let use_coal = self.coal_dense && !tiled && !use_mx8 && ct <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8) && (k / ks) % coal_bk == 0;
         let (f, sm, swap_xy) = if tiled && use_mx8 && self.tpipe > 0 {
             let st = mx8_pt_stages(r, self.tpipe);
             (&self.f[&format!("tc_mxf8_ptiled_r{r}_s{st}")], (st * mx8_pt_stage(r)).max(32768), true)
@@ -541,6 +592,8 @@ impl Tc {
             (&self.f[&format!("tc_tiled_f{fmt}_r{r}")], 0, false)
         } else if use_mx8 {
             (&self.f[&format!("tc_mxf8_dense_r{r}_c{ct}")], 0, false)
+        } else if use_coal {
+            (&self.f[&format!("tc_coal_dense_f{fmt}_c{ct}")], 0, false)
         } else {
             (&self.f[&format!("tc_dense_f{fmt}_r{r}_c{ct}")], 0, false)
         };
@@ -574,7 +627,7 @@ impl Tc {
 
     pub fn multi(&self, fmt: usize, mats: &[(u64, u64, f32, usize, u64, usize)], x: u64, ldx: usize, k: usize, m: usize, cap_m: usize, skp: u64, s: &Stream) -> R<()> {
         if mats.len() == 1 { let (w, ws, ws2, n, y, ldy) = mats[0]; return self.dense(fmt, w, ws, ws2, x, ldx, y, ldy, n, k, m, cap_m, skp, s); }
-        if m <= self.warp_maxm && k % 512 == 0 && (fmt == MX8 || fmt == FP4 || fmt == BF16) && mats.len() <= 6 {
+        if m <= self.wmax() && k % 512 == 0 && (fmt == MX8 || fmt == FP4 || fmt == BF16) && mats.len() <= 6 {
             let mm: Vec<(usize, u64, u64, f32, usize, u64, usize)> = mats.iter().map(|&(w, ws, ws2, n, y, ldy)| (fmt, w, ws, ws2, n, y, ldy)).collect();
             return self.multi_mix_warp(&mm, x, ldx, k, m, skp, s);
         }
@@ -584,19 +637,24 @@ impl Tc {
             #[repr(C)] #[derive(Clone, Copy)]
             struct MA { m: [MM; 6], nmat: i32, pad: i32 }
             let mut a = MA { m: [MM::default(); 6], nmat: mats.len() as i32, pad: 0 };
-            let tot_nb: usize = mats.iter().map(|mm| (mm.3 + 31) / 32).sum();
+            let b64 = fmt == MX8 && self.csm_b64;
+            let br = if b64 { 64 } else { 32 };
+            let tot_nb: usize = mats.iter().map(|mm| (mm.3 + br - 1) / br).sum();
             let (mut b0, mut off) = (0usize, 0u64);
             let mut red = vec![];
             for (i, &(w, ws, ws2, n, y, ldy)) in mats.iter().enumerate() {
-                let nb = (n + 31) / 32;
+                let nb = (n + br - 1) / br;
                 let ks = if tot_nb < 48 && (k / 128) % 2 == 0 && 2 * m * n * 4 <= self.skp_bytes / 4 { 2 } else { 1 };
                 let yy = if ks > 1 { let p = skp + off; off += (ks * m * n * 4) as u64; off = (off + 255) & !255; red.push((p, ks, n, y, ldy, ws2)); p } else { y };
                 a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { enc_ldy(ldy) }, ks: ks as i32, b0: b0 as i32, pad: 0 };
                 b0 += nb * ks;
             }
-            let f = &self.f[if fmt == MX8 { if m <= 8 { "tc_csm_mx8_multi_c1" } else { "tc_csm_mx8_multi_c2" } } else { if m <= 8 { "tc_csm_fp4_multi_c1" } else { "tc_csm_fp4_multi_c2" } }];
+            let f = &self.f[if fmt == MX8 {
+                if b64 { if m <= 8 { "tc_csm_mx8_b64_multi_c1" } else { "tc_csm_mx8_b64_multi_c2" } }
+                else { if m <= 8 { "tc_csm_mx8_multi_c1" } else { "tc_csm_mx8_multi_c2" } }
+            } else { if m <= 8 { "tc_csm_fp4_multi_c1" } else { "tc_csm_fp4_multi_c2" } }];
             let (ldx_, k_, m_) = (ldx as i32, k as i32, m as i32);
-            unsafe { f.launch((b0 as u32, 1, 1), (64, 1, 1), 0, s.s, &mut args![a, x, ldx_, k_, m_])?; }
+            unsafe { f.launch((b0 as u32, 1, 1), (if b64 { 128 } else { 64 }, 1, 1), 0, s.s, &mut args![a, x, ldx_, k_, m_])?; }
             for (p, ks, n, y, ldy, ws2) in red {
                 let (ks_, m_, n_, ldy_) = (ks as i32, m as i32, n as i32, enc_ldy(ldy));
                 unsafe { self.skred.launch((((m * n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![p, ks_, m_, n_, y, ldy_, ws2])?; }
@@ -629,11 +687,14 @@ impl Tc {
             let (xq, xs) = self.gx.pack_nv4(x, ldx, k, m, 6, s)?;
             return self.gx.dense(1, mats, xq, xs, k, m, s);
         }
+        let coal_bk = match fmt { FP4 => 256, MX8 => 128, _ => 64 };
+        let mut all_coal = self.coal_dense && !tiled && !use_mx8 && ct_of(m) <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8);
         for (i, &(w, ws, ws2, n, y, ldy)) in mats.iter().enumerate() {
             let (r, ks) = self.plan_m(fmt, n, k, m, cap_m, tiled);
             if i == 0 { r0 = r; } else if r != r0 { return Err("multi: matrices need the same R".into()); }
+            if (k / ks) % coal_bk != 0 { all_coal = false; }
             let yy = if ks > 1 { let p = skp + off; off += (ks * m * n * 4) as u64; off = (off + 255) & !255; red.push((p, ks, n, y, ldy, ws2)); p } else { y };
-            a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { enc_ldy(ldy) }, ks: ks as i32, b0: b0 as i32, pad: 0 };
+            a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { enc_ldy(ldy) }, ks: ks as i32, b0: b0 as i32, pad: fmt as i32 };
             b0 += ((n + if tiled { 127 } else { 63 }) / if tiled { 128 } else { 64 }) * ks;
         }
         if off as usize > self.skp_bytes { return Err("multi: split-K partials exceed the buffer".into()); }
@@ -648,6 +709,8 @@ impl Tc {
             (&self.f[&format!("tc_tmulti_f{fmt}_r{r0}")], 0, false)
         } else if use_mx8 {
             (&self.f[&format!("tc_mxf8_multi_r{r0}_c{ct}")], 0, false)
+        } else if all_coal {
+            (&self.f[&format!("tc_coal_multi_mix_c{ct}")], 0, false)
         } else {
             (&self.f[&format!("tc_multi_f{fmt}_r{r0}_c{ct}")], 0, false)
         };
@@ -664,7 +727,24 @@ impl Tc {
         Ok(())
     }
 
+    /// Warp-streaming multi-matrix GEMM. Passes of more than warp_sub rows are run as consecutive launches of <= warp_sub rows:
+    /// the kernel treats rows independently, so every row gets the bits it gets in a one-row pass, at the kernel size that is
+    /// fastest on GB10 (the 12/16/24/32-row instances spill registers).
     fn multi_mix_warp(&self, mats: &[(usize, u64, u64, f32, usize, u64, usize)], x: u64, ldx: usize, k: usize, m: usize, skp: u64, s: &Stream) -> R<()> {
+        if m <= self.warp_sub { return self.multi_mix_warp1(mats, x, ldx, k, m, skp, s); }
+        let mut r0 = 0usize;
+        while r0 < m {
+            let mm = (m - r0).min(self.warp_sub);
+            let sub: Vec<(usize, u64, u64, f32, usize, u64, usize)> = mats.iter().map(|&(fmt, w, ws, ws2, n, y, ldy)| {
+                let stride = (ldy & !BF16_OUT) * if ldy & BF16_OUT != 0 { 2 } else { 4 };
+                (fmt, w, ws, ws2, n, y + (r0 * stride) as u64, ldy)
+            }).collect();
+            self.multi_mix_warp1(&sub, x + (r0 * ldx * 2) as u64, ldx, k, mm, skp, s)?;
+            r0 += mm;
+        }
+        Ok(())
+    }
+    fn multi_mix_warp1(&self, mats: &[(usize, u64, u64, f32, usize, u64, usize)], x: u64, ldx: usize, k: usize, m: usize, skp: u64, s: &Stream) -> R<()> {
         #[repr(C)] #[derive(Clone, Copy, Default)]
         struct MM { w: u64, s: u64, y: u64, ws2: f32, n: i32, ldy: i32, ks: i32, b0: i32, fmt: i32 }
         #[repr(C)] #[derive(Clone, Copy)]
@@ -680,7 +760,7 @@ impl Tc {
             a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { enc_ldy(ldy) }, ks: ks as i32, b0: b0 as i32, fmt: fmt as i32 };
             b0 += nb * ks;
         }
-        let mb = if m <= 1 { 1 } else if m <= 4 { 4 } else if m <= 8 { 8 } else if m <= 12 { 12 } else { 16 };
+        let mb = warp_mb(m);
         let f = &self.f[&format!("tc_warp_multi_mix_m{mb}")];
         let (ldx_, k_, m_) = (ldx as i32, k as i32, m as i32);
         unsafe { f.launch((b0 as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![a, x, ldx_, k_, m_])?; }
@@ -695,7 +775,7 @@ impl Tc {
     /// For small M (< tiled_min): single fused launch across all mats! For large M: groups by fmt to use tiled MMA.
     pub fn multi_mix(&self, mats: &[(usize, u64, u64, f32, usize, u64, usize)], x: u64, ldx: usize, k: usize, m: usize, cap_m: usize, skp: u64, s: &Stream) -> R<()> {
         if mats.is_empty() { return Ok(()); }
-        if m <= self.warp_maxm && k % 512 == 0 && mats.len() <= 6 && mats.iter().all(|mm| mm.0 == MX8 || mm.0 == FP4 || mm.0 == BF16) {
+        if m <= self.wmax() && k % 512 == 0 && mats.len() <= 6 && mats.iter().all(|mm| mm.0 == MX8 || mm.0 == FP4 || mm.0 == BF16) {
             return self.multi_mix_warp(mats, x, ldx, k, m, skp, s);
         }
         if mats.iter().all(|mm| mm.0 == mats[0].0) {
@@ -719,15 +799,18 @@ impl Tc {
         let mut a = MA { m: [MM::default(); 6], nmat: mats.len() as i32, pad: 0 };
         let (mut b0, mut off) = (0usize, 0u64);
         let mut red = vec![];
+        let mut all_coal = self.coal_dense && ct_of(m) <= 4;
         for (i, &(fmt, w, ws, ws2, n, y, ldy)) in mats.iter().enumerate() {
             let (_, ks) = self.plan_m(fmt, n, k, m, cap_m, false);
+            let coal_bk = match fmt { FP4 => 256, MX8 => 128, _ => 64 };
+            if !((fmt == BF16 || fmt == FP4 || fmt == MX8) && (k / ks) % coal_bk == 0) { all_coal = false; }
             let yy = if ks > 1 { let p = skp + off; off += (ks * m * n * 4) as u64; off = (off + 255) & !255; red.push((p, ks, n, y, ldy, ws2)); p } else { y };
             a.m[i] = MM { w, s: ws, y: yy, ws2, n: n as i32, ldy: if ks > 1 { n as i32 } else { enc_ldy(ldy) }, ks: ks as i32, b0: b0 as i32, fmt: fmt as i32 };
             b0 += ((n + 63) / 64) * ks;
         }
         if off as usize > self.skp_bytes { return Err("multi_mix: split-K partials exceed the buffer".into()); }
         let ct = ct_of(m);
-        let f = &self.f[&format!("tc_multi_mix_r32_c{ct}")];
+        let f = if all_coal { &self.f[&format!("tc_coal_multi_mix_c{ct}")] } else { &self.f[&format!("tc_multi_mix_r32_c{ct}")] };
         let (ldx_, k_, m_) = (ldx as i32, k as i32, m as i32);
         unsafe { f.launch((b0 as u32, ((m + 8 * ct - 1) / (8 * ct)) as u32, 1), (128, 1, 1), 0, s.s, &mut args![a, x, ldx_, k_, m_])?; }
         for (p, ks, n, y, ldy, ws2) in red {
@@ -764,14 +847,23 @@ impl Tc {
             return Ok(());
         }
         let ct = ct_of(m);
-        let f = &self.f[&format!("tc_upmix_f{fmt}_c{ct}")];
+        if fmt == MX8 && m <= 16 && env_bool("FERRITE_CSM_UPMIX", false) {
+            let f = &self.f[if m <= 8 { "tc_csm_upmix_mx8_c1" } else { "tc_csm_upmix_mx8_c2" }];
+            unsafe { f.launch((128, 1, 1), (128, 1, 1), 0, s.s, &mut args![w, ws, x, m_, normed, mixed])?; }
+            return Ok(());
+        }
+        let f = if self.coal_dense && fmt == MX8 && ct <= 4 {
+            &self.f[&format!("tc_coal_upmix_f3_c{ct}")]
+        } else {
+            &self.f[&format!("tc_upmix_f{fmt}_c{ct}")]
+        };
         unsafe { f.launch((128, ((m + 8 * ct - 1) / (8 * ct)) as u32, 1), (128, 1, 1), 0, s.s, &mut args![w, ws, x, m_, normed, mixed])?; }
         Ok(())
     }
-    /// FERRITE_MEMX bit 1 is usable for an M-row prefill pass: the HC down runs on gx_dense_xq and the HC up on upmix_x1
+    /// FERRITE_MEMX bit 1 is usable when normed (>=12 MiB) would spill L2 (m >= 768): HC down on gx_dense_xqh, HC up on upmix_x3
     pub fn hc_rinv_ok(&self, m: usize) -> bool {
-        m >= self.tiled_min && m >= self.mx8_mma_min && m >= 128 && self.hcx & 1 != 0 && 256 >= self.tiled_nmin
-            && self.gx.on(GX_XQ, m) && self.plan_m(MX8, 256, 8192, m, 0, true).1 == 1
+        m >= self.tiled_min && m >= self.mx8_mma_min && m >= 768 && self.hcx & 1 != 0 && 256 >= self.tiled_nmin
+            && self.gx.on(GX_XQ, m)
     }
     /// HC down (MXFP8, N = 256, K = 8192) with normed rebuilt from h (FERRITE_MEMX bit 1)
     pub fn hc_down_h(&self, w: u64, ws: u64, h: u64, rinv: u64, nw: u64, y: u64, ldy: usize, m: usize, s: &Stream) -> R<()> {

@@ -819,6 +819,10 @@ extern "C" __global__ void __launch_bounds__(256) gx_dense_xqh_r8_t1_c4(const Gx
     PDL_ENTRY extern __shared__ __align__(16) uint8_t gsm[];
     gx_dense_xqh_impl<8, 1, 4, 2>(a, H, rinv, nw, K, M, gsm);
 }
+extern "C" __global__ void __launch_bounds__(128) gx_dense_xqh_r4_t1_c2(const GxArgs a, const bf16* H, const float* rinv, const bf16* nw, int K, int M) {
+    PDL_ENTRY extern __shared__ __align__(16) uint8_t gsm[];
+    gx_dense_xqh_impl<4, 1, 2, 2>(a, H, rinv, nw, K, M, gsm);
+}
 
 // ============================================================================================================
 // Fused mix_out (MXFP8 128x128 GEMM) + HC branch writeback + RMSNorm sum_sq / next_inj accumulation (2026-12-12)
@@ -836,20 +840,27 @@ __device__ __forceinline__ uint2 gx_pck4(const float* f) {
 }
 __device__ __forceinline__ float gx_bfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
-extern "C" __global__ void __launch_bounds__(256) gx_dense_mix_wb_f3(
+template <int FL>
+__device__ __forceinline__ void gx_dense_mix_wb_impl(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, float ws2,
         const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xs, int K, int M,
         bf16* __restrict__ H, const float* __restrict__ prev_inj,
-        const bf16* __restrict__ nw, const bf16* __restrict__ inj_w, float* __restrict__ ss_ia) {
-    PDL_ENTRY extern __shared__ __align__(16) uint8_t sm[];
-    using G = GxGeo<3, 4, 2, 8, 2>;
-    constexpr int TN = G::TN, TM = G::TM, NT = G::NT, S = 2, N = GX_D;
+        const bf16* __restrict__ nw, const bf16* __restrict__ inj_w, float* __restrict__ ss_ia, uint8_t* sm) {
+    using G = GxGeo<FL, 4, 2, 8, 2>;
+    constexpr int TN = G::TN, TM = G::TM, NT = G::NT, N = GX_D;
+    constexpr int KE = (FL == 3) ? 128 : 256;
+    constexpr int SRB = G::SRB;
+    // M bit 30 = FERRITE_MIXWB_DET: each column tile stores its partial sums in its own slot ss_ia[m][tile][20] and
+    // gx_hc_fin_rinv adds the 16 tiles in a fixed order. The atomicAdd form adds them in CTA completion order: the row norm
+    // (hence everything after it) changed in its last bits from run to run.
+    const int det = M >> 30; M &= 0x3fffffff;
     int bxm, byn;
     gx_swizzle(bxm, byn);
     const int tid = threadIdx.x;
     const int nb0 = byn * TN, m0 = bxm * TM;
-    const size_t rowb = (size_t)K, srow = (size_t)(K >> 5);
-    const int nit = K / 128;
+    const size_t rowb = (FL == 3) ? (size_t)K : (size_t)(K >> 1);
+    const size_t srow = (FL == 3) ? (size_t)(K >> 5) : (size_t)(K >> 4);
+    const int nit = K / KE;
     const int ntile = min(16, (M - m0 + 7) / 8);
     float acc[16][4];
 #pragma unroll
@@ -869,10 +880,16 @@ extern "C" __global__ void __launch_bounds__(256) gx_dense_mix_wb_f3(
             const int tok = i >> 3, ch = i & 7, m = m0 + tok;
             gx_cp16(base + G::XOFF + tok * GX_RS + ch * 16, Xq + (size_t)(m < M ? m : 0) * rowb + kb + ch * 16, m < M);
         }
-        if (tid < TN) gx_cp4(base + G::WSOFF + tid * 4, Ws + (size_t)min(nb0 + tid, N - 1) * srow + (size_t)it * 4);
+        if (tid < TN) {
+            const uint8_t* src = Ws + (size_t)min(nb0 + tid, N - 1) * srow + (size_t)it * SRB;
+            if (SRB == 16) gx_cp16(base + G::WSOFF + tid * 16, src, true);
+            else           gx_cp4(base + G::WSOFF + tid * 4, src);
+        }
         if (tid < TM) {
             const int m = m0 + tid;
-            gx_cp4(base + G::XSOFF + tid * 4, Xs + (size_t)(m < M ? m : 0) * srow + (size_t)it * 4);
+            const uint8_t* src = Xs + (size_t)(m < M ? m : 0) * srow + (size_t)it * SRB;
+            if (SRB == 16) gx_cp16(base + G::XSOFF + tid * 16, src, m < M);
+            else           gx_cp4(base + G::XSOFF + tid * 4, src);
         }
         gx_commit();
     };
@@ -882,7 +899,7 @@ extern "C" __global__ void __launch_bounds__(256) gx_dense_mix_wb_f3(
         gx_wait<0>();
         __syncthreads();
         if (it + 1 < nit) stage(it + 1, (it + 1) & 1); else gx_commit();
-        gx_stage_mma<3, 4, 2, 8, 2>(sm + (it & 1) * G::STB, acc, ntile);
+        gx_stage_mma<FL, 4, 2, 8, 2>(sm + (it & 1) * G::STB, acc, ntile);
     }
     gx_wait<0>();
     __syncthreads();
@@ -930,7 +947,10 @@ extern "C" __global__ void __launch_bounds__(256) gx_dense_mix_wb_f3(
                 ia2 += __shfl_xor_sync(0xffffffffu, ia2, off);
                 ia3 += __shfl_xor_sync(0xffffffffu, ia3, off);
             }
-            if (lane == 0) {
+            if (lane == 0 && det) {
+                float* dst = ss_ia + ((size_t)m * 16 + byn) * 20;
+                dst[s] = ssq; dst[4 + s * 4 + 0] = ia0; dst[4 + s * 4 + 1] = ia1; dst[4 + s * 4 + 2] = ia2; dst[4 + s * 4 + 3] = ia3;
+            } else if (lane == 0) {
                 float* dst = ss_ia + (size_t)m * 20;
                 atomicAdd(dst + s, ssq);
                 atomicAdd(dst + 4 + s * 4 + 0, ia0);
@@ -941,15 +961,42 @@ extern "C" __global__ void __launch_bounds__(256) gx_dense_mix_wb_f3(
         }
     }
 }
+extern "C" __global__ void __launch_bounds__(256) gx_dense_mix_wb_f3(
+        const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, float ws2,
+        const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xs, int K, int M,
+        bf16* __restrict__ H, const float* __restrict__ prev_inj,
+        const bf16* __restrict__ nw, const bf16* __restrict__ inj_w, float* __restrict__ ss_ia) {
+    PDL_ENTRY extern __shared__ __align__(16) uint8_t sm[];
+    gx_dense_mix_wb_impl<3>(W, Ws, ws2, Xq, Xs, K, M, H, prev_inj, nw, inj_w, ss_ia, sm);
+}
+extern "C" __global__ void __launch_bounds__(256) gx_dense_mix_wb_f1(
+        const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, float ws2,
+        const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xs, int K, int M,
+        bf16* __restrict__ H, const float* __restrict__ prev_inj,
+        const bf16* __restrict__ nw, const bf16* __restrict__ inj_w, float* __restrict__ ss_ia) {
+    PDL_ENTRY extern __shared__ __align__(16) uint8_t sm[];
+    gx_dense_mix_wb_impl<1>(W, Ws, ws2, Xq, Xs, K, M, H, prev_inj, nw, inj_w, ss_ia, sm);
+}
 
 // Finalize rinv[M, 4] and next_inj[M, 4] from ss_ia[M, 20]. grid ((M+31)/32) x 128 (4 threads/row)
 extern "C" __global__ void __launch_bounds__(128) gx_hc_fin_rinv(
         const float* __restrict__ ss_ia, int M, float* __restrict__ rinv_out, float* __restrict__ inj_out) {
     PDL_ENTRY
+    const int det = M >> 30; M &= 0x3fffffff;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int m = idx >> 2, k = idx & 3;
     if (m >= M) return;
-    const float* p = ss_ia + (size_t)m * 20;
+    float pd[20];
+    if (det) {
+#pragma unroll
+        for (int i = 0; i < 20; i++) pd[i] = 0.f;
+        for (int t = 0; t < 16; t++) {
+            const float* q = ss_ia + ((size_t)m * 16 + t) * 20;
+#pragma unroll
+            for (int i = 0; i < 20; i++) pd[i] += q[i];
+        }
+    }
+    const float* p = det ? pd : ss_ia + (size_t)m * 20;
     const float r0 = 1.0f / sqrtf(p[0] / 2048.0f + 1e-6f);
     const float r1 = 1.0f / sqrtf(p[1] / 2048.0f + 1e-6f);
     const float r2 = 1.0f / sqrtf(p[2] / 2048.0f + 1e-6f);
