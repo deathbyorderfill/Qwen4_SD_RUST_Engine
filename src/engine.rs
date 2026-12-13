@@ -688,7 +688,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let ctl_cfg = CtlCfg {
         use_pld, pld_sampled, use_tree: use_tree && std::env::var("FERRITE_CTL_TREE").map(|v| v != "0").unwrap_or(false),
         pld_cap: pld_k.min(spec_rows.saturating_sub(1)).min(env_usize("FERRITE_CTL_PLD_ROWS", 31).clamp(5, CT_MAXR - 2) - 1), pld_n, maxpos, sub_hi,
-        tree_b: tree_b_greedy, tree_b_s: tree_b_sampled, tree_b_h: tree_b_high, sampled_b: env_usize("FERRITE_DF_SAMPLED_B", 8).clamp(2, TREE_MAX), tree_tau: tree_tau_g, tree_tau_s,
+        tree_b: tree_b_greedy, tree_b_s: tree_b_sampled, tree_b_h: tree_b_high, sampled_b: env_usize("FERRITE_DF_SAMPLED_B", 16).clamp(2, TREE_MAX), tree_tau: tree_tau_g, tree_tau_s,
         probe_every: env_usize("FERRITE_CTL_PROBE", 24) as u32, probe_len: env_usize("FERRITE_CTL_PROBE_LEN", 3) as u32,
         gate: std::env::var("FERRITE_CTL_GATE").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0),
         reuse: std::env::var("FERRITE_CTL_REUSE").map(|v| v != "0").unwrap_or(true),
@@ -809,7 +809,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                         let use_gpu_tk = top_k <= 64;
                         loop {
                             let dist = if use_gpu_tk {
-                                let tk = m.topk64_of(u, top_k)?;
+                                let tk = m.topk64_of_nuc(u, top_k, temp, top_p)?;
                                 target_dist_topk(&tk, temp, top_k, top_p)
                             } else {
                                 let lg = m.logits_of(u)?;
@@ -1115,7 +1115,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 let use_gpu_tk = q.job.r.top_k <= 64;
                 for e in 0..d.len() {
                     let dist = if use_gpu_tk {
-                        let tk = m.topk64_of(base + e, q.job.r.top_k)?;
+                        let tk = m.topk64_of_nuc(base + e, q.job.r.top_k, q.job.r.temperature, q.job.r.top_p)?;
                         target_dist_topk(&tk, q.job.r.temperature, q.job.r.top_k, q.job.r.top_p)
                     } else {
                         let lg = m.logits_of(base + e)?;
@@ -1128,7 +1128,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 }
                 if !rejected {
                     let dist = if use_gpu_tk {
-                        let tk = m.topk64_of(base + d.len(), q.job.r.top_k)?;
+                        let tk = m.topk64_of_nuc(base + d.len(), q.job.r.top_k, q.job.r.temperature, q.job.r.top_p)?;
                         target_dist_topk(&tk, q.job.r.temperature, q.job.r.top_k, q.job.r.top_p)
                     } else {
                         let lg = m.logits_of(base + d.len())?;
@@ -1156,7 +1156,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 }
             } else {
                 let dist = if q.job.r.top_k <= 64 {
-                    let tk = m.topk64_of(base, q.job.r.top_k)?;
+                    let tk = m.topk64_of_nuc(base, q.job.r.top_k, q.job.r.temperature, q.job.r.top_p)?;
                     target_dist_topk(&tk, q.job.r.temperature, q.job.r.top_k, q.job.r.top_p)
                 } else {
                     let lg = m.logits_of(base)?;

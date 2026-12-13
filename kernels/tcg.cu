@@ -1126,6 +1126,39 @@ extern "C" __global__ void q4_quant(const bf16* __restrict__ W, size_t mstride, 
     reinterpret_cast<uint2*>(cp)[0] = make_uint2(lo, hi);
     scales[((size_t)m * rows + r) * (K / 16) + grp] = sb.__x;
 }
+extern "C" __global__ void q2_quant_g32(const bf16* __restrict__ W, int rows, int K, float g,
+                                        uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) { PDL_ENTRY
+    const int r = blockIdx.x, grp = threadIdx.x;
+    if (r >= rows) return;
+    const bf16* w = W + (size_t)r * K + grp * 32;
+    float v[32], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; i++) { v[i] = __bfloat162float(w[i]); ss += v[i] * v[i]; }
+    float s = sqrtf(ss * (1.0f / 32.0f)) * 0.50f;
+#pragma unroll
+    for (int it = 0; it < 2; it++) {
+        float num = 0.f, den = 0.f;
+        const float thr = 2.0f * s;
+#pragma unroll
+        for (int i = 0; i < 32; i++) {
+            const float av = fabsf(v[i]);
+            const float c = av > thr ? 3.0f : 1.0f;
+            num += av * c;
+            den += c * c;
+        }
+        s = den > 0.f ? (num / den) : 0.f;
+    }
+    __nv_fp8_e4m3 sb(fminf(s / g, 448.0f));
+    const float thr = 2.0f * float(sb) * g;
+    uint32_t lo = 0u, hi = 0u;
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        const uint32_t c = (fabsf(v[i]) > thr ? 1u : 0u) | (v[i] < 0.f ? 2u : 0u);
+        if (i < 16) lo |= c << (2 * i); else hi |= c << (2 * (i - 16));
+    }
+    reinterpret_cast<uint2*>(codes + (size_t)r * (K / 4) + grp * 8)[0] = make_uint2(lo, hi);
+    scales[(size_t)r * (K / 32) + grp] = sb.__x;
+}
 extern "C" __global__ void gather_bytes(const uint8_t* __restrict__ src, const int* __restrict__ idx, int rb, uint8_t* __restrict__ dst) { PDL_ENTRY 
     const uint4* s = reinterpret_cast<const uint4*>(src + (size_t)max(idx[blockIdx.x], 0) * rb);   // negative = "no row" marker
     uint4* d = reinterpret_cast<uint4*>(dst + (size_t)blockIdx.x * rb);
@@ -3409,9 +3442,9 @@ __device__ __forceinline__ void tc_coal_dense_blk(
         uint8_t* sm, const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, float ws2,
         const bf16* __restrict__ X, int ldx, float* __restrict__ Y, int ldy,
         int N, int K, int M, int bx, int by, int z, int ks) {
-    constexpr int BK = (FMT == 1) ? 256 : ((FMT == 3) ? 128 : 64);
+    constexpr int BK = (FMT == 4) ? 512 : ((FMT == 1) ? 256 : ((FMT == 3) ? 128 : 64));
     constexpr int WB = 64 * 128; // 8 KiB
-    constexpr int SB = (FMT == 1) ? (64 * 16) : ((FMT == 3) ? (64 * 4) : 0);
+    constexpr int SB = (FMT == 1 || FMT == 4) ? (64 * 16) : ((FMT == 3) ? (64 * 4) : 0);
     constexpr int STB = WB + SB;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb0 = bx * 64, n0 = nb0 + warp * 16, m0 = by * 8 * CT;
@@ -3426,8 +3459,8 @@ __device__ __forceinline__ void tc_coal_dense_blk(
     auto stage_w = [&](int it, int b) {
         uint8_t* base = sm + b * STB;
         const int kb = k0 + it * BK;
-        const size_t rbytes = (FMT == 1) ? (size_t)(K >> 1) : ((FMT == 3) ? (size_t)K : (size_t)K * 2);
-        const size_t kb_bytes = (FMT == 1) ? (size_t)(kb >> 1) : ((FMT == 3) ? (size_t)kb : (size_t)kb * 2);
+        const size_t rbytes = (FMT == 4) ? (size_t)(K >> 2) : ((FMT == 1) ? (size_t)(K >> 1) : ((FMT == 3) ? (size_t)K : (size_t)K * 2));
+        const size_t kb_bytes = (FMT == 4) ? (size_t)(kb >> 2) : ((FMT == 1) ? (size_t)(kb >> 1) : ((FMT == 3) ? (size_t)kb : (size_t)kb * 2));
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             const int i = tid + j * 128;
@@ -3443,6 +3476,11 @@ __device__ __forceinline__ void tc_coal_dense_blk(
             if (tid < 64) {
                 const int gr = min(nb0 + tid, N - 1);
                 cp16(base + WB + tid * 16, Ws + (size_t)gr * (K >> 4) + (kb >> 4), true);
+            }
+        } else if constexpr (FMT == 4) {
+            if (tid < 64) {
+                const int gr = min(nb0 + tid, N - 1);
+                cp16(base + WB + tid * 16, Ws + (size_t)gr * (K >> 5) + (kb >> 5), true);
             }
         }
         cp_commit();
@@ -3527,6 +3565,52 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                     }
                 }
             }
+        } else if constexpr (FMT == 4) {
+#pragma unroll
+            for (int hb = 0; hb < 2; hb++) {
+                const uint4 wa = *reinterpret_cast<const uint4*>(Wsm + rA * 128 + (((4 * hb + t) ^ g) << 4));
+                const uint4 wb = *reinterpret_cast<const uint4*>(Wsm + rB * 128 + (((4 * hb + t) ^ g) << 4));
+                const uint32_t sa2 = *reinterpret_cast<const unsigned short*>(Ssm + rA * 16 + 8 * hb + 2 * t);
+                const uint32_t sb2 = *reinterpret_cast<const unsigned short*>(Ssm + rB * 16 + 8 * hb + 2 * t);
+                const int kb_h = kb + 256 * hb + 64 * t;
+#pragma unroll
+                for (int grp = 0; grp < 2; grp++) {
+                    const float sfA = e4m3v(sa2 >> (8 * grp)), sfB = e4m3v(sb2 >> (8 * grp));
+                    const uint32_t loA = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(sfA));
+                    const uint32_t hiA = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(sfA * 3.0f));
+                    const uint32_t loB = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(sfB));
+                    const uint32_t hiB = (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(sfB * 3.0f));
+                    const uint32_t w0 = (grp == 0) ? wa.x : wa.z, w1 = (grp == 0) ? wa.y : wa.w;
+                    const uint32_t v0 = (grp == 0) ? wb.x : wb.z, v1 = (grp == 0) ? wb.y : wb.w;
+#pragma unroll
+                    for (int sub = 0; sub < 2; sub++) {
+                        const uint32_t ww = (sub == 0) ? w0 : w1, vv = (sub == 0) ? v0 : v1;
+                        uint32_t a[4][4];
+                        a[0][0] = dual2x2_ps(ww,       loA, hiA); a[0][1] = dual2x2_ps(vv,       loB, hiB);
+                        a[0][2] = dual2x2_ps(ww >> 4,  loA, hiA); a[0][3] = dual2x2_ps(vv >> 4,  loB, hiB);
+                        a[1][0] = dual2x2_ps(ww >> 8,  loA, hiA); a[1][1] = dual2x2_ps(vv >> 8,  loB, hiB);
+                        a[1][2] = dual2x2_ps(ww >> 12, loA, hiA); a[1][3] = dual2x2_ps(vv >> 12, loB, hiB);
+                        a[2][0] = dual2x2_ps(ww >> 16, loA, hiA); a[2][1] = dual2x2_ps(vv >> 16, loB, hiB);
+                        a[2][2] = dual2x2_ps(ww >> 20, loA, hiA); a[2][3] = dual2x2_ps(vv >> 20, loB, hiB);
+                        a[3][0] = dual2x2_ps(ww >> 24, loA, hiA); a[3][1] = dual2x2_ps(vv >> 24, loB, hiB);
+                        a[3][2] = dual2x2_ps(ww >> 28, loA, hiA); a[3][3] = dual2x2_ps(vv >> 28, loB, hiB);
+#pragma unroll
+                        for (int c = 0; c < CT; c++) {
+                            if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
+                            uint4 x0 = make_uint4(0u, 0u, 0u, 0u), x1 = make_uint4(0u, 0u, 0u, 0u);
+                            if (xc[c]) {
+                                const bf16* pp = xc[c] + kb_h + 32 * grp + 16 * sub;
+                                asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x0.x), "=r"(x0.y), "=r"(x0.z), "=r"(x0.w) : "l"(pp));
+                                asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x1.x), "=r"(x1.y), "=r"(x1.z), "=r"(x1.w) : "l"(pp + 8));
+                            }
+                            mma16816(acc[c], a[0][0], a[0][1], a[0][2], a[0][3], x0.x, x0.y);
+                            mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], x0.z, x0.w);
+                            mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], x1.x, x1.y);
+                            mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], x1.z, x1.w);
+                        }
+                    }
+                }
+            }
         } else {
 #pragma unroll
             for (int hb = 0; hb < 2; hb++) {
@@ -3570,12 +3654,13 @@ __device__ __forceinline__ void tc_coal_dense_blk(
 #define TCCD(FMT, CT, OCC) extern "C" __global__ void __launch_bounds__(128, OCC) tc_coal_dense_f##FMT##_c##CT( \
         const uint8_t* W, const uint8_t* Ws, float ws2, const bf16* X, int ldx, float* Y, int ldy, int N, int K, int M) { \
     PDL_LAUNCH; \
-    constexpr int SB_ = (FMT == 1) ? (64 * 16) : ((FMT == 3) ? (64 * 4) : 0); \
+    constexpr int SB_ = (FMT == 1 || FMT == 4) ? (64 * 16) : ((FMT == 3) ? (64 * 4) : 0); \
     __shared__ __align__(16) uint8_t sm[2 * (64 * 128 + SB_)]; \
     tc_coal_dense_blk<FMT, CT>(sm, W, Ws, ws2, X, ldx, Y, ldy, N, K, M, blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z); }
 TCCD(0, 1, 5) TCCD(0, 2, 5) TCCD(0, 4, 4)
 TCCD(1, 1, 5) TCCD(1, 2, 5) TCCD(1, 4, 4)
 TCCD(3, 1, 5) TCCD(3, 2, 5) TCCD(3, 4, 4)
+TCCD(4, 1, 5) TCCD(4, 2, 5) TCCD(4, 4, 4)
 
 template <int CT>
 __device__ __forceinline__ void tc_coal_multi_mix_impl(const MultiArgs& a, const bf16* __restrict__ X, int ldx, int K, int M) {

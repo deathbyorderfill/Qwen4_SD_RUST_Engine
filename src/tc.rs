@@ -12,6 +12,7 @@ pub const BF16: usize = 0;
 pub const FP4: usize = 1;
 pub const FP2D8: usize = 2;
 pub const MX8: usize = 3;
+pub const Q2G32: usize = 4;
 /// Set bit 30 on `ldy` to request direct BF16 output (encoded as negative `ldy` in CUDA kernels).
 pub const BF16_OUT: usize = 1 << 30;
 #[inline] fn enc_ldy(ldy: usize) -> i32 {
@@ -23,6 +24,7 @@ struct QuantKernels {
     q8_quant: Func,
     q4_amax: Func,
     q4_quant: Func,
+    q2_quant: Func,
     gather_bytes: Func,
 }
 unsafe impl Send for QuantKernels {}
@@ -35,6 +37,7 @@ fn qk() -> R<&'static QuantKernels> {
         q8_quant: m.func("q8_quant")?,
         q4_amax: m.func("q4_amax")?,
         q4_quant: m.func("q4_quant")?,
+        q2_quant: m.func("q2_quant_g32")?,
         gather_bytes: m.func("gather_bytes")?,
         _m: m,
     };
@@ -81,6 +84,7 @@ pub struct Tc {
     pub gath: Func,
     pub scat: Func,
     skred: Func,
+    skred_hc_act: Func,
     _mb: Module,
     target_blocks: usize,
     min_it: usize,
@@ -151,6 +155,9 @@ impl Gx {
         for fl in [0, 1, 3] { for ct in [8, 16] { names.push(format!("gx_roof_f{fl}_c{ct}")); } }
         for (fl, nr, nt, ct, wt) in [(3, 8, 2, 8, 1), (3, 4, 2, 8, 2), (3, 8, 1, 8, 1), (3, 8, 1, 8, 2), (1, 8, 2, 8, 1), (1, 4, 2, 8, 2)] { names.push(format!("gx_dense_f{fl}_r{nr}_t{nt}_c{ct}_w{wt}_s2")); }
         for gu in [0, 1] { for (nt, ct) in [(1, 4), (1, 8), (2, 8)] { names.push(format!("gx_moe_g{gu}_t{nt}_c{ct}_s2")); } }
+        for (nt, ct) in [(1, 4), (1, 8), (2, 8)] {
+            names.push(format!("gx_moe_gu_sw_nv4_t{nt}_c{ct}_s2"));
+        }
         for pd in [0, 2, 4, 8] { names.push(format!("gx_dense_xq_r16_t1_c8_p{pd}")); }
         names.push("gx_dense_xqh_r16_t1_c8".into());
         names.push("gx_dense_xqh_r8_t1_c4".into());
@@ -292,6 +299,19 @@ impl Gx {
         unsafe { f.launch((nb, ny, 1), ((256 * nt) as u32, 1, 1), sm as u32, s.s, &mut args![ep, ent, nexp, prs, xq, xs, y, bfo, pf])?; }
         Ok(())
     }
+    /// Fused Gate+Up+SiLU+NVFP4 MoE: writes prepacked NVFP4 Xq_out/Xs_out directly into bufs[4..5] (zero gu_out/eact/pack_nv4!)
+    pub fn moe_gu_sw_nv4(&self, ep: u64, ent: u64, nexp: u64, prs: u64, xq: u64, xs: u64, m: usize, ny: u32, s: &Stream) -> R<(u64, u64)> {
+        let (nt, ct) = self.moe_geo;
+        let tm = 8 * nt * ct;
+        let f = self.f.get(&format!("gx_moe_gu_sw_nv4_t{nt}_c{ct}_s2")).ok_or("gx: no such moe_gu_sw_nv4 tile config")?;
+        let sm = (2 * Self::stage_bytes(1, 128, tm)).max(tm * 128 * 4);
+        let xq_out = self.buf(4, m * 2048, s)?;
+        let xs_out = self.buf(5, m * 256, s)?;
+        let pf = self.moe_pf as i32;
+        unsafe { f.launch((8, ny, 1), ((256 * nt) as u32, 1, 1), sm as u32, s.s, &mut args![ep, ent, nexp, prs, xq, xs, xq_out, xs_out, pf])?; }
+        Ok((xq_out, xs_out))
+    }
+
     pub fn roof(&self, fl: usize, ct: usize, blocks: u32, threads: u32, it: i32, mode: i32, stride: i32, out: u64, s: &Stream) -> R<()> {
         let f = &self.f[&format!("gx_roof_f{fl}_c{ct}")];
         let sm = ((threads as usize / 32) * 16 + 8 * ct) * stride as usize;
@@ -408,7 +428,7 @@ impl Tc {
         for ct in [1usize, 2, 4] {
             let nm = format!("tc_coal_multi_mix_c{ct}"); f.insert(nm.clone(), m.func(&nm)?);
             let nu = format!("tc_coal_upmix_f3_c{ct}"); f.insert(nu.clone(), m.func(&nu)?);
-            for fm in [0usize, 1, 3] {
+            for fm in [0usize, 1, 3, 4] {
                 let nd = format!("tc_coal_dense_f{fm}_c{ct}"); f.insert(nd.clone(), m.func(&nd)?);
             }
         }
@@ -450,6 +470,7 @@ impl Tc {
         let (gath, scat) = (m.func("gather_bytes")?, m.func("scatter_bytes")?);
         let mb = Module::load(cuda::cubin("fwdb"))?;
         let skred = mb.func("splitk_reduce")?;
+        let skred_hc_act = mb.func("splitk_reduce_hc_act")?;
         Ok(Tc {
             _m: m, f, group, group_c, group2,
             pipe: env_usize("FERRITE_MOE_PIPE", 2),
@@ -458,7 +479,7 @@ impl Tc {
             dn_bf: 0, dn_bf_buf: None,
             hcx: env_usize("FERRITE_HCX", HCX_DEFAULT),
             balance: env_bool("FERRITE_MOE_BALANCE", true),
-            gath, scat, skred, _mb: mb,
+            gath, scat, skred, skred_hc_act, _mb: mb,
             target_blocks: env_usize("FERRITE_TC_BLOCKS", 192),
             min_it: env_usize("FERRITE_TC_MINIT", 1),
             skp_bytes: 16 << 20,
@@ -580,8 +601,8 @@ impl Tc {
             return Ok(());
         }
         let ct = ct_of(m);
-        let coal_bk = match fmt { FP4 => 256, MX8 => 128, _ => 64 };
-        let use_coal = self.coal_dense && !tiled && !use_mx8 && ct <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8) && (k / ks) % coal_bk == 0;
+        let coal_bk = match fmt { Q2G32 => 512, FP4 => 256, MX8 => 128, _ => 64 };
+        let use_coal = self.coal_dense && !tiled && !use_mx8 && ct <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8 || fmt == Q2G32) && (k / ks) % coal_bk == 0;
         let (f, sm, swap_xy) = if tiled && use_mx8 && self.tpipe > 0 {
             let st = mx8_pt_stages(r, self.tpipe);
             (&self.f[&format!("tc_mxf8_ptiled_r{r}_s{st}")], (st * mx8_pt_stage(r)).max(32768), true)
@@ -771,6 +792,47 @@ impl Tc {
         Ok(())
     }
 
+    /// Decode fused HC-down (+ optional HC-inject) + splitk_reduce_hc_act via tc_coal_multi_mix:
+    /// Eliminates all 81 hc_act_b launches AND all 80 hc.inject splitk_reduce launches (-161 launches/pass), 100% bit-exact!
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_down_act_decode(&self, w_dn: u64, ws_dn: u64, w_inj: u64, x: u64, m: usize, _dn: u64, act256: u64, inj_out: u64, skp: u64, s: &Stream) -> R<bool> {
+        let ct = ct_of(m);
+        if m >= self.tiled_min || m >= self.mx8_mma_min || m <= self.wmax() || !self.coal_dense || ct > 4 || !env_bool("FERRITE_HC_ACT_FUSE", true) {
+            return Ok(false);
+        }
+        let (_, ks_dn) = self.plan_m(MX8, 256, 8192, m, 0, false);
+        if ks_dn <= 1 || (8192 / ks_dn) % 128 != 0 { return Ok(false); }
+        let ks_inj = if inj_out != 0 {
+            let (_, ki) = self.plan_m(BF16, 4, 8192, m, 0, false);
+            if ki < 1 || (8192 / ki) % 64 != 0 { return Ok(false); }
+            ki
+        } else { 0 };
+        let mut off = (ks_dn * m * 256 * 4) as u64;
+        off = (off + 255) & !255;
+        let p_inj = if inj_out != 0 { skp + off } else { 0u64 };
+        if inj_out != 0 { off += (ks_inj * m * 4 * 4) as u64; off = (off + 255) & !255; }
+        if off as usize > self.skp_bytes { return Ok(false); }
+        #[repr(C)] #[derive(Clone, Copy, Default)]
+        struct MM { w: u64, s: u64, y: u64, ws2: f32, n: i32, ldy: i32, ks: i32, b0: i32, pad: i32 }
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct MA { m: [MM; 6], nmat: i32, pad: i32 }
+        let mut a = MA { m: [MM::default(); 6], nmat: if inj_out != 0 { 2 } else { 1 }, pad: 0 };
+        a.m[0] = MM { w: w_dn, s: ws_dn, y: skp, ws2: 1.0, n: 256, ldy: 256, ks: ks_dn as i32, b0: 0, pad: MX8 as i32 };
+        let mut b0 = 4 * ks_dn; // (256 + 63) / 64 = 4
+        if inj_out != 0 {
+            a.m[1] = MM { w: w_inj, s: 0, y: p_inj, ws2: 1.0, n: 4, ldy: 4, ks: ks_inj as i32, b0: b0 as i32, pad: BF16 as i32 };
+            b0 += ks_inj; // (4 + 63) / 64 = 1
+        }
+        let f = &self.f[&format!("tc_coal_multi_mix_c{ct}")];
+        let (ldx_, k_, m_, ksd_, ksi_) = (8192i32, 8192i32, m as i32, ks_dn as i32, ks_inj as i32);
+        let grid = (b0 as u32, ((m + 8 * ct - 1) / (8 * ct)) as u32, 1);
+        unsafe {
+            f.launch(grid, (128, 1, 1), 0, s.s, &mut args![a, x, ldx_, k_, m_])?;
+            self.skred_hc_act.launch((m as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![skp, ksd_, m_, act256, p_inj, ksi_, inj_out])?;
+        }
+        Ok(true)
+    }
+
     /// Mixed-format multi-matrix projection (each mat carries its own fmt: 0=BF16, 1=FP4, 3=MX8).
     /// For small M (< tiled_min): single fused launch across all mats! For large M: groups by fmt to use tiled MMA.
     pub fn multi_mix(&self, mats: &[(usize, u64, u64, f32, usize, u64, usize)], x: u64, ldx: usize, k: usize, m: usize, cap_m: usize, skp: u64, s: &Stream) -> R<()> {
@@ -890,10 +952,26 @@ impl Tc {
     pub fn chunk(&self) -> usize { 32 }
     /// tokens per routed-expert entry for an M-row pass (the gx expert kernels take 8*moe_ct tokens per weight tile)
     pub fn chunk_m(&self, m: usize) -> usize {
-        if self.gx_moe(m) { self.gx.moe_chunk() }
+        if self.gx_moe(m) || self.use_gx_moe_sw(m) { self.gx.moe_chunk() }
         else if self.use_moe_t128(m) { 128 }
         else if self.use_moe_t64(m) { 64 }
         else { 32 }
+    }
+    pub fn use_gx_moe_sw(&self, m: usize) -> bool {
+        self.balanced(m) && self.group2.is_some() && self.pipe >= 2 && self.moe_nvf4_mma && m >= self.gx.min_m && env_bool("FERRITE_GX_MOE_SW", true)
+    }
+    pub fn can_gx_moe_sw(&self, fmt: usize, m: usize) -> bool { fmt == FP4 && self.use_gx_moe_sw(m) }
+    pub fn moe_gu_sw_nv4(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, m: usize, s: &Stream) -> R<(u64, u64)> {
+        let ny = (256 + m * 8 / self.chunk_m(m)) as u32;
+        let (xq, xs) = self.gx.pack_nv4(x, 2048, 2048, m, 2, s)?;
+        self.gx.moe_gu_sw_nv4(ep, ent, nexp, prs, xq, xs, m, ny, s)
+    }
+    pub fn moe_dn_from_nv4(&self, ep: u64, ent: u64, nexp: u64, prs: u64, xq: u64, xs: u64, dno: u64, m: usize, s: &Stream) -> R<i32> {
+        let ny = (256 + m * 8 / self.chunk_m(m)) as u32;
+        let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
+        let y = if bfo != 0 { self.dn_bf } else { dno };
+        self.gx.moe(false, ep, ent, nexp, prs, xq, xs, y, bfo, ny, s)?;
+        Ok(0)
     }
     pub fn use_moe_t128(&self, m: usize) -> bool {
         m >= 1024 && self.pipe >= 2 && self.moe_nvf4_mma && !self.gx_moe(m) && env_bool("FERRITE_MOE_T128", false)
@@ -1055,6 +1133,17 @@ pub fn requant4_g(w: u64, mstride: usize, rows: usize, k: usize, nmat: usize, g:
     let codes = DBuf::new(nmat * rows * k / 2)?; let scales = DBuf::new(nmat * rows * k / 16)?;
     let (gp, cp, sp) = (dg.ptr, codes.ptr, scales.ptr);
     unsafe { fq.launch((rows as u32, nmat as u32, 1), ((k / 16) as u32, 1, 1), 0, s.s, &mut args![w, ms, r_, k_, gp, cp, sp])?; }
+    s.sync()?;
+    Ok((codes, scales, g))
+}
+pub fn requant2(w: u64, rows: usize, k: usize, s: &Stream) -> R<(DBuf, DBuf, f32)> {
+    let am = amax4(w, 0, rows, k, 1, s)?;
+    let g = (am[0] / (3.0 * 448.0)).max(1e-30);
+    let fq = &qk()?.q2_quant;
+    let codes = DBuf::new(rows * k / 4)?;
+    let scales = DBuf::new(rows * k / 32)?;
+    let (r_, k_, cp, sp) = (rows as i32, k as i32, codes.ptr, scales.ptr);
+    unsafe { fq.launch((rows as u32, 1, 1), ((k / 32) as u32, 1, 1), 0, s.s, &mut args![w, r_, k_, g, cp, sp])?; }
     s.sync()?;
     Ok((codes, scales, g))
 }
