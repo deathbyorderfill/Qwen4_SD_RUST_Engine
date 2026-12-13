@@ -11,10 +11,17 @@ if [[ ! -x "$BIN" ]]; then
     (cd "$ROOT_DIR" && cargo build --release)
 fi
 
-export FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
+if [[ -z "${FERRITE_MODEL:-}" ]]; then
+    if [[ -d "$HOME/models/Dark-Frost-35B-NVFP4" ]]; then
+        FERRITE_MODEL="$HOME/models/Dark-Frost-35B-NVFP4"
+    else
+        FERRITE_MODEL="$HOME/models/Qwen4-35B-A3B-NVFP4"
+    fi
+fi
+export FERRITE_MODEL
 export FERRITE_DFLASH_DIR="${FERRITE_DFLASH_DIR:-$HOME/models/Qwen4-35B-A3B-Dflash2}"
 export FERRITE_SPEC="${FERRITE_SPEC:-dflash2}"
-export FERRITE_DF_BLOCK="${FERRITE_DF_BLOCK:-8}"
+export FERRITE_DF_BLOCK="${FERRITE_DF_BLOCK:-10}"
 export FERRITE_DF_ADAPTIVE="${FERRITE_DF_ADAPTIVE:-1}"
 export FERRITE_PLD="${FERRITE_PLD:-1}"
 
@@ -29,16 +36,17 @@ export FERRITE_HC_MX8="${FERRITE_HC_MX8:-1}"
 export FERRITE_HEAD_MX8="${FERRITE_HEAD_MX8:-1}"
 export FERRITE_HC_UPPERM="${FERRITE_HC_UPPERM:-1}"
 
-# 8 concurrent 264k-context slots with MMAX=4096 prefill & CUDA-graphed decode/verify (vcap=64)
+# 8 concurrent 264k-context slots with MMAX=4096 prefill & CUDA-graphed decode/verify (vcap=256 for Dual-SAM K=248)
 export FERRITE_SLOTS="${FERRITE_SLOTS:-8}"
 export FERRITE_MAXPOS="${FERRITE_MAXPOS:-264192}"
 export FERRITE_MMAX="${FERRITE_MMAX:-4096}"
+export FERRITE_VCAP="${FERRITE_VCAP:-256}"
 export FERRITE_GDN_WY="${FERRITE_GDN_WY:-1}"
 export FERRITE_GDN_WY_MIN="${FERRITE_GDN_WY_MIN:-128}"
-export FERRITE_SPEC_ROWS="${FERRITE_SPEC_ROWS:-48}"
+export FERRITE_SPEC_ROWS="${FERRITE_SPEC_ROWS:-256}"
 export FERRITE_GRAPH_MAX="${FERRITE_GRAPH_MAX:-64}"
 export FERRITE_PREFIX="${FERRITE_PREFIX:-1}"
-export FERRITE_LOAD_THREADS="${FERRITE_LOAD_THREADS:-8}"
+export FERRITE_LOAD_THREADS="${FERRITE_LOAD_THREADS:-4}"
 
 HOST="${FERRITE_HOST:-0.0.0.0:30000}"
 MODEL_NAME="${FERRITE_SERVED_MODEL:-qwen4}"

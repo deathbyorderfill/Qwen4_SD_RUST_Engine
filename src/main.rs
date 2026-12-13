@@ -21,7 +21,7 @@ pub fn default_view() -> String {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: ferrite-qwen4 <info | list [view] [--all] | q4-chat-check <oracle.json> | q4-oracle <oracle.json> | bench-pass | test-tc | test-qsa | serve [addr] [model] | tokenize ... | chat-render ... | load-test ... | bw | mma-peak>");
+    eprintln!("usage: ferrite-qwen4 <info | list [view] [--all] | q4-chat-check <oracle.json> | q4-oracle <oracle.json> | bench-pass | test-tc | test-qsa | test-tk | head-err [oracle.json] | serve [addr] [model] | tokenize ... | chat-render ... | load-test ... | bw | mma-peak | launch-lat | gemm-roof | gemm-bench>");
     std::process::exit(2)
 }
 
@@ -186,6 +186,26 @@ fn bw() -> Result<(), Box<dyn std::error::Error>> {
     d.sync()?; Ok(())
 }
 
+/// launch-lat: per-kernel latency of an empty kernel inside a CUDA graph (the floor every extra launch in a pass pays).
+fn launch_lat() -> Result<(), Box<dyn std::error::Error>> {
+    let d = cuda::Device::open(0)?;
+    let m = cuda::Module::load(cuda::cubin("basic"))?; let f = m.func("read_bw")?;
+    let b = cuda::DBuf::new(1 << 20)?; b.zero()?; let o = cuda::DBuf::new(4)?;
+    let s = cuda::Stream::new()?;
+    for (blocks, threads) in [(1u32, 32u32), (1, 256), (8, 256), (48, 128), (200, 128), (512, 128)] {
+        let (p, n16, op) = (b.ptr, 0u64, o.ptr);
+        let n = 1000;
+        s.begin_capture()?;
+        for _ in 0..n { unsafe { f.launch((blocks, 1, 1), (threads, 1, 1), 0, s.s, &mut args![p, n16, op])?; } }
+        let g = s.end_capture()?;
+        s.launch_graph(&g)?; s.sync()?;
+        let t = std::time::Instant::now();
+        for _ in 0..5 { s.launch_graph(&g)?; s.sync()?; }
+        println!("empty kernel {blocks:4} x {threads:3}: {:5.2} us/launch (graph of {n}, pdl={})", t.elapsed().as_secs_f64() * 1e6 / (5 * n) as f64, cuda::pdl());
+    }
+    d.sync()?; Ok(())
+}
+
 fn mma_peak() -> Result<(), Box<dyn std::error::Error>> {
     let d = cuda::Device::open(0)?;
     let m = cuda::Module::load(cuda::cubin("basic"))?; let f = m.func("mma_peak")?;
@@ -217,6 +237,10 @@ fn main() {
         "list" => list(&arg_view, flag("--all")),
         "bw" => bw(),
         "mma-peak" => mma_peak(),
+        "launch-lat" => launch_lat(),
+        "gemm-roof" => tc::gemm_roof(),
+        "gemm-bench" => tc::gemm_bench(),
+        "hc-bench" => tc::hc_bench(),
         "serve" => serve(
             a.get(2).map(|s| s.as_str()).unwrap_or("0.0.0.0:30000"),
             a.get(3).map(|s| s.as_str()).unwrap_or("qwen4"),
@@ -225,10 +249,14 @@ fn main() {
         "q4-chat-check" => model::q4_chat_check(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
         "q4-oracle" => model::q4_oracle(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
         "test-dflash" => model::test_dflash(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
+        "test-tree" => model::test_tree(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
         "bench-pass" => model::bench_pass(&view),
+        "prefill-hash" => model::prefill_hash(&view),
         "test-tools" => tools::selftest(),
         "test-tc" => tc::test(&arg_view),
         "test-qsa" => model::test_qsa(),
+        "test-tk" => model::test_tk(),
+        "head-err" => model::head_err(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
         "tokenize" => tokenize(&a[2..]),
         "chat-render" => chat_render(&a[2..]),
         "serve-echo" => serve_echo(a.get(2).map(|s| s.as_str()).unwrap_or("127.0.0.1:8091")),

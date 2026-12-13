@@ -20,6 +20,17 @@ pub const DF_MASK_ID: i32 = 248077;
 pub const DF_TOPK: usize = 16;
 pub const DF_TOPK_CH: usize = 32;
 pub const DF_RANK: usize = 256;
+pub const TREE_MAX: usize = 16;
+
+#[derive(Clone, Debug)]
+pub struct DraftTree {
+    pub n: usize,
+    pub toks: [u32; TREE_MAX],
+    pub par: [i32; TREE_MAX],
+    pub dep: [i32; TREE_MAX],
+    pub msk: [u32; TREE_MAX],
+    pub q: [f32; TREE_MAX],
+}
 pub fn default_dflash_dir() -> String {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     format!("{home}/models/Qwen4-35B-A3B-Dflash2")
@@ -83,11 +94,20 @@ struct DfK {
     grouped_conv: Func,
     attn_prep: Func,
     attn: Func,
+    attn_sk: Func,
+    attn_sk_red: Func,
+    attn_blk6: Func,
+    attn_blk10: Func,
     swiglu: Func,
     gather_pred: Func,
     topk16_p1: Func,
+    topk16_p1_bf16: Func,
     topk16_p2: Func,
     selector_walk: Func,
+    selector_tree: Func,
+    refine_prep: Func,
+    embed_tokens: Func,
+    refine_merge: Func,
 }
 
 pub struct DFlash2 {
@@ -106,6 +126,10 @@ pub struct DFlash2 {
     inv_freq: DBuf,
     /// Optional DFlash2-only NVFP4 copy of target lm_head (100% lossless since target verifies!)
     df_head: Option<DfLin>,
+    /// Compact 65,536-vocab active sub-head (3.8x less DRAM traffic for drafter; 100% 0-TV lossless since target verifies!)
+    df_sub_head: Option<DfLin>,
+    df_sub_ids: Option<DBuf>,
+    pub sub_vocab_hi: u32,
     // Per-slot ring-buffer KV caches for the 5 draft layers: [nslot, kv_cap, 2, 128] bf16 (kv_cap <= 4096; bit-exact for DF_WIN=2048!)
     kc: Vec<DBuf>,
     vc: Vec<DBuf>,
@@ -144,6 +168,13 @@ pub struct DFlash2 {
     cand_vals: DBuf,     // [max_blk, 16] f32
     out_toks: DBuf,      // [max_blk] i32
     out_q: DBuf,         // [max_blk, 16] f32
+    // DDTree output buffers (max TREE_MAX = 16 nodes per request)
+    t_tok: DBuf, t_par: DBuf, t_dep: DBuf, t_msk: DBuf, t_q: DBuf,
+    h_t_out: Pinned,     // [nslot * TREE_MAX * 20] bytes (tok, par, dep, msk, q packed)
+    // 2-Pass Confidence-Guided Diffusion Refinement scratch buffers
+    ref_toks: DBuf, ref_k: DBuf, p1_ids: DBuf, p1_vals: DBuf, p1_sel: DBuf,
+    refine_en: bool, refine_tau: f32, refine_max: usize,
+    tree_graphs: HashMap<(usize, usize, usize, bool), Graph>,
     // Single packed input buffer for draft_blocks (1 async H2D instead of 6 sync H2D + ctx_sync!)
     // Layout (aligned to 64B): anchors [nslot] | temps [nslot] | greedy [nslot] | rpos [max_blk] | rslot [max_blk] | unif [max_blk]
     d_in: DBuf,
@@ -153,10 +184,13 @@ pub struct DFlash2 {
     off_rpos: usize,
     off_rslot: usize,
     off_unif: usize,
+    off_topp: usize,
+    q_tscale: f32,
+    q_topp: f32,
     h_out_toks: Pinned,
     h_cand_ids: Pinned,
     h_out_q: Pinned,
-    graphs: HashMap<(usize, usize), Graph>,
+    graphs: HashMap<(usize, usize, bool), Graph>,
     use_graph: bool,
 }
 
@@ -186,11 +220,20 @@ impl DFlash2 {
             grouped_conv: m.func("df_grouped_conv")?,
             attn_prep: m.func("df_attn_prep")?,
             attn: m.func("df_attn")?,
+            attn_sk: m.func("df_attn_sk")?,
+            attn_sk_red: m.func("df_attn_sk_red")?,
+            attn_blk6: m.func("df_attn_blk6")?,
+            attn_blk10: m.func("df_attn_blk10")?,
             swiglu: m.func("df_swiglu")?,
             gather_pred: m.func("df_gather_pred")?,
             topk16_p1: m.func("df_topk16_p1")?,
+            topk16_p1_bf16: m.func("df_topk16_p1_bf16")?,
             topk16_p2: m.func("df_topk16_p2")?,
             selector_walk: m.func("df_selector_walk")?,
+            selector_tree: m.func("df_selector_tree")?,
+            refine_prep: m.func("df_refine_prep")?,
+            embed_tokens: m.func("df_embed_tokens")?,
+            refine_merge: m.func("df_refine_merge")?,
         };
         let p = |n: &str| w.ptr(n);
         let fp4 = env_bool("FERRITE_DF_FP4", true);
@@ -204,9 +247,9 @@ impl DFlash2 {
                 in_norm: p(&format!("{pre}.input_layernorm.weight")),
                 post_norm: p(&format!("{pre}.post_attention_layernorm.weight")),
                 ac_base: p(&format!("{pre}.attention_conv.base_kernel")),
-                ac_proj: DfLin::bf16(&w, &format!("{pre}.attention_conv.kernel_projection"))?,
+                ac_proj: DfLin::bf16(&w, &format!("{pre}.attention_conv.kernel_projection"))?.maybe_quant(false, fp4 || mx8, s)?,
                 mc_base: p(&format!("{pre}.mlp_conv.base_kernel")),
-                mc_proj: DfLin::bf16(&w, &format!("{pre}.mlp_conv.kernel_projection"))?,
+                mc_proj: DfLin::bf16(&w, &format!("{pre}.mlp_conv.kernel_projection"))?.maybe_quant(false, fp4 || mx8, s)?,
                 q: DfLin::bf16(&w, &format!("{pre}.self_attn.q_proj"))?.maybe_quant(fp4, mx8, s)?,
                 k: DfLin::bf16(&w, &format!("{pre}.self_attn.k_proj"))?.maybe_quant(fp4, mx8, s)?,
                 v: DfLin::bf16(&w, &format!("{pre}.self_attn.v_proj"))?.maybe_quant(fp4, mx8, s)?,
@@ -223,6 +266,19 @@ impl DFlash2 {
             let (wp, sp) = (c.ptr, sc.ptr);
             Some(DfLin { fmt: crate::tc::FP4, n: crate::model::VOCAB, k: DF_D, w: wp, sc: sp, ws2: g[0], _own: vec![c, sc] })
         } else { None };
+        let sub_n: usize = std::env::var("FERRITE_DF_SUBVOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(98304);
+        let sub_vocab_hi = if sub_n >= 1024 && sub_n < crate::model::VOCAB { (sub_n - 64) as u32 } else { 0u32 };
+        let (df_sub_head, df_sub_ids) = if sub_vocab_hi > 0 {
+            if let Some(ref h) = df_head {
+                let mut idx: Vec<i32> = (0..sub_vocab_hi as i32).collect();
+                for sp_id in 248044i32..(248044 + 64) { idx.push(sp_id); }
+                let sw = crate::tc::gather_bytes(h.w, &idx, DF_D / 2, s)?;
+                let ssc = crate::tc::gather_bytes(h.sc, &idx, DF_D / 16, s)?;
+                let (wp, sp) = (sw.ptr, ssc.ptr);
+                let di = DBuf::from_slice(&idx)?;
+                (Some(DfLin { fmt: h.fmt, n: idx.len(), k: DF_D, w: wp, sc: sp, ws2: h.ws2, _own: vec![sw, ssc] }), Some(di))
+            } else { (None, None) }
+        } else { (None, None) };
         let inv_freq = DBuf::from_slice(&(0..64).map(|i| (1e7f64).powf(-(i as f64) / 64.0) as f32).collect::<Vec<f32>>())?;
         let kv_cap = maxpos.min(std::env::var("FERRITE_DF_KVCAP").ok().and_then(|v| v.parse().ok()).unwrap_or(4096usize).max(2048 + 64));
         let z = |n: usize| -> R<DBuf> { let b = DBuf::new(n)?; b.zero()?; Ok(b) };
@@ -242,7 +298,8 @@ impl DFlash2 {
         let off_rpos = off_greedy + align64(nslot * 4);
         let off_rslot = off_rpos + align64(max_blk * 4);
         let off_unif = off_rslot + align64(max_blk * 4);
-        let in_bytes = off_unif + align64(max_blk * 4);
+        let off_topp = off_unif + align64(max_blk * 4);
+        let in_bytes = off_topp + align64(nslot * 4);
         eprintln!(
             "ferrite: DFlash2 loaded in {:.2} s (block_size={block_size}, fp4={fp4}, mx8={mx8}, head_fp4={head_fp4}, tap={:?}, kv_cap={kv_cap}, kv={:.0} MiB)",
             t0.elapsed().as_secs_f64(),
@@ -262,7 +319,7 @@ impl DFlash2 {
             sel_proj,
             pred_cb,
             succ_cb,
-            inv_freq, df_head, kc, vc, kv_cap, mmax,
+            inv_freq, df_head, df_sub_head, df_sub_ids, sub_vocab_hi, kc, vc, kv_cap, mmax,
             tap_cat: z(mmax * DF_NTAP * DF_D * 2)?,
             cat_gath: z(mmax * DF_NTAP * DF_D * 2)?,
             ctx_f32: z(mmax * DF_D * 4)?,
@@ -294,9 +351,26 @@ impl DFlash2 {
             cand_vals: z(max_blk * DF_TOPK * 4)?,
             out_toks: z(max_blk * 4)?,
             out_q: z(max_blk * DF_TOPK * 4)?,
+            t_tok: z(nslot * TREE_MAX * 4)?,
+            t_par: z(nslot * TREE_MAX * 4)?,
+            t_dep: z(nslot * TREE_MAX * 4)?,
+            t_msk: z(nslot * TREE_MAX * 4)?,
+            t_q: z(nslot * TREE_MAX * 4)?,
+            h_t_out: Pinned::new(nslot * TREE_MAX * 20 + 64)?,
+            ref_toks: z(max_blk * 4)?,
+            ref_k: z(nslot * 4)?,
+            p1_ids: z(max_blk * DF_TOPK * 4)?,
+            p1_vals: z(max_blk * DF_TOPK * 4)?,
+            p1_sel: z(max_blk * DF_RANK * 4)?,
+            refine_en: env_bool("FERRITE_DF_REFINE", false),
+            refine_tau: std::env::var("FERRITE_DF_REFINE_TAU").ok().and_then(|x| x.parse().ok()).unwrap_or(0.65),
+            refine_max: std::env::var("FERRITE_DF_REFINE_MAX").ok().and_then(|x| x.parse().ok()).unwrap_or(5),
+            tree_graphs: HashMap::new(),
             d_in: z(in_bytes)?,
             h_in: Pinned::new(in_bytes)?,
-            off_temps, off_greedy, off_rpos, off_rslot, off_unif,
+            off_temps, off_greedy, off_rpos, off_rslot, off_unif, off_topp,
+            q_tscale: std::env::var("FERRITE_DF_QT").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0),
+            q_topp: std::env::var("FERRITE_DF_QP").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0),
             h_out_toks: Pinned::new(max_blk * 4)?,
             h_cand_ids: Pinned::new(max_blk * DF_TOPK * 4)?,
             h_out_q: Pinned::new(max_blk * DF_TOPK * 4)?,
@@ -354,11 +428,15 @@ impl DFlash2 {
     /// Run DFlash2 draft forward for `reqs` = `[(slot, pos0, anchor_tok, temp, greedy)]`.
     /// Returns per request: `(draft_tokens [B-1], cand_ids [B-1][16], q_probs [B-1][16])`.
     #[allow(clippy::too_many_arguments)]
+    /// The drafter's NVFP4 requant of lm_head: (fmt, codes, scales, global scale).
+    pub fn head_fp4(&self) -> Option<(usize, u64, u64, f32)> { self.df_head.as_ref().map(|h| (h.fmt, h.w, h.sc, h.ws2)) }
+
     pub fn draft_blocks(
         &mut self,
-        reqs: &[(usize, usize, u32, f32, bool)],
+        reqs: &[(usize, usize, u32, f32, bool, f32)],
         uniforms: &[f32],
         bsz_req: usize,
+        use_sub: bool,
         embed_ptr: u64,
         lm_head: (usize, u64, u64, f32),
         tc: &Tc,
@@ -380,9 +458,11 @@ impl DFlash2 {
             let p_grd = std::slice::from_raw_parts_mut(base.add(self.off_greedy) as *mut i32, bs);
             let p_pos = std::slice::from_raw_parts_mut(base.add(self.off_rpos) as *mut i32, m);
             let p_slt = std::slice::from_raw_parts_mut(base.add(self.off_rslot) as *mut i32, m);
-            for (bi, &(slot, pos0, anc, temp, is_g)) in reqs.iter().enumerate() {
+            let p_tpp = std::slice::from_raw_parts_mut(base.add(self.off_topp) as *mut f32, bs);
+            for (bi, &(slot, pos0, anc, temp, is_g, top_p)) in reqs.iter().enumerate() {
                 p_anc[bi] = anc as i32;
-                p_tmp[bi] = temp;
+                p_tmp[bi] = temp * self.q_tscale;
+                p_tpp[bi] = if self.q_topp > 0.0 { self.q_topp } else { top_p };
                 p_grd[bi] = is_g as i32;
                 for j in 0..bsz {
                     p_pos[bi * bsz + j] = (pos0 + j) as i32;
@@ -393,7 +473,7 @@ impl DFlash2 {
                 let p_u = std::slice::from_raw_parts_mut(base.add(self.off_unif) as *mut f32, n_pred_tot);
                 p_u.copy_from_slice(&uniforms[..n_pred_tot]);
             }
-            let copy_bytes = if !uniforms.is_empty() { self.off_unif + n_pred_tot * 4 } else { self.off_rslot + m * 4 };
+            let copy_bytes = if !uniforms.is_empty() { self.off_topp + bs * 4 } else { self.off_rslot + m * 4 };
             cuda::htod_async(self.d_in.ptr, base, copy_bytes, s)?;
         }
         let d_base = self.d_in.ptr;
@@ -403,9 +483,15 @@ impl DFlash2 {
         let rpos_p = d_base + self.off_rpos as u64;
         let rslot_p = d_base + self.off_rslot as u64;
         let un_p = d_base + self.off_unif as u64;
-        let gkey = (bs, bsz);
+        let tpp_p = d_base + self.off_topp as u64;
+        let df_prof = std::env::var("FERRITE_DF_PROF").is_ok();
+        let (mut t_lay, mut t_attn, mut t_head, mut t_tk) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        if df_prof { s.sync()?; }
+        let t_p0 = Instant::now();
+        let use_sub = use_sub && self.df_sub_head.is_some() && self.df_sub_ids.is_some();
+        let gkey = (bs, bsz, use_sub);
         let (mut capturing, mut replayed) = (false, false);
-        if self.use_graph {
+        if self.use_graph && !df_prof {
             if let Some(g) = self.graphs.get(&gkey) { s.launch_graph(g)?; replayed = true; }
             else if self.graphs.len() < 64 { s.begin_capture()?; capturing = true; }
         }
@@ -440,8 +526,20 @@ impl DFlash2 {
                 )?;
                 let (dq, dk, dv, qn, kn, qo, kc, vc) = (self.dq.ptr, self.dk.ptr, self.dv.ptr, l.qn, l.kn, self.qout.ptr, self.kc[li].ptr, self.vc[li].ptr);
                 l2(&self.k.attn_prep, (18, mm), 128, s, &mut args![dq, dk, dv, qn, kn, ifr, rpos_p, rslot_p, kv_cap_, qo, kc, vc])?;
+                let ta0 = if df_prof { s.sync()?; Instant::now() } else { t_p0 };
                 let aout = self.aout.ptr;
-                l2(&self.k.attn, (16, mm), 128, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, aout])?;
+                if m <= 16 {
+                    let tmp_p = self.df_logits.ptr;
+                    let ns = 4i32;
+                    unsafe { self.k.attn_sk.launch((2, mm, ns as u32), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, tmp_p])?; }
+                    l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
+                } else if bs >= 8 && bsz <= 10 {
+                    let f = if bsz <= 6 { &self.k.attn_blk6 } else { &self.k.attn_blk10 };
+                    l2(f, (2, bs as u32), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?;
+                } else {
+                    l2(&self.k.attn, (2, mm), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, aout])?;
+                }
+                if df_prof { s.sync()?; t_attn += ta0.elapsed().as_secs_f64(); }
                 tc.dense(l.o.fmt, l.o.w, l.o.sc, l.o.ws2, aout, DF_D, self.proj_f32.ptr, DF_D, DF_D, DF_D, m, cap_m, skp, s)?;
                 let (pf_p, s1, f1) = (self.proj_f32.ptr, 1i32, 1i32);
                 l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![pf_p, cf_p, base_p, b_i, s1, f1, x_p])?;
@@ -464,19 +562,38 @@ impl DFlash2 {
             l1(&self.k.add_rmsnorm, mm, 256, s, &mut args![x_p, res_p, fnw, x2_p])?;
             let ph_p = self.pred_h.ptr;
             l2(&self.k.gather_pred, ((DF_D / 256) as u32, n_pred_tot as u32), 256, s, &mut args![x2_p, b_i, ph_p])?;
-            let (lm_fmt, lm_w, lm_sc, lm_ws2) = match &self.df_head {
-                Some(h) => (h.fmt, h.w, h.sc, h.ws2),
-                None => lm_head,
+            if df_prof { s.sync()?; t_lay = t_p0.elapsed().as_secs_f64() - t_attn; }
+            let th0 = if df_prof { Instant::now() } else { t_p0 };
+            let (lm_fmt, lm_w, lm_sc, lm_ws2, lm_n, sub_p) = if use_sub {
+                let h = self.df_sub_head.as_ref().unwrap();
+                (h.fmt, h.w, h.sc, h.ws2, h.n, self.df_sub_ids.as_ref().unwrap().ptr)
+            } else {
+                match &self.df_head {
+                    Some(h) => (h.fmt, h.w, h.sc, h.ws2, crate::model::VOCAB, 0u64),
+                    None => (lm_head.0, lm_head.1, lm_head.2, lm_head.3, crate::model::VOCAB, 0u64),
+                }
             };
-            tc.dense(lm_fmt, lm_w, lm_sc, lm_ws2, ph_p, DF_D, self.df_logits.ptr, crate::model::VOCAB, crate::model::VOCAB, DF_D, n_pred_tot, cap_m, skp, s)?;
-            let (lg_p, v_i, ti_p, tv_p, cid_p, cval_p) = (self.df_logits.ptr, crate::model::VOCAB as i32, self.tmp_ids.ptr, self.tmp_vals.ptr, self.cand_ids.ptr, self.cand_vals.ptr);
-            l2(&self.k.topk16_p1, (DF_TOPK_CH as u32, n_pred_tot as u32), 256, s, &mut args![lg_p, v_i, ti_p, tv_p])?;
-            l1(&self.k.topk16_p2, n_pred_tot as u32, 256, s, &mut args![ti_p, tv_p, cid_p, cval_p])?;
+            tc.dense(lm_fmt, lm_w, lm_sc, lm_ws2, ph_p, DF_D, self.df_logits.ptr, lm_n | crate::tc::BF16_OUT, lm_n, DF_D, n_pred_tot, cap_m, skp, s)?;
+            if df_prof { s.sync()?; t_head = th0.elapsed().as_secs_f64(); }
+            let ttk0 = if df_prof { Instant::now() } else { t_p0 };
+            let (lg_p, v_i, ti_p, tv_p, cid_p, cval_p) = (self.df_logits.ptr, lm_n as i32, self.tmp_ids.ptr, self.tmp_vals.ptr, self.cand_ids.ptr, self.cand_vals.ptr);
+            l2(&self.k.topk16_p1_bf16, (DF_TOPK_CH as u32, n_pred_tot as u32), 256, s, &mut args![lg_p, v_i, ti_p, tv_p])?;
+            l1(&self.k.topk16_p2, n_pred_tot as u32, 256, s, &mut args![ti_p, tv_p, cid_p, cval_p, sub_p])?;
+            if df_prof { s.sync()?; t_tk = ttk0.elapsed().as_secs_f64(); }
+            let tsel0 = if df_prof { Instant::now() } else { t_p0 };
             tc.dense(crate::tc::BF16, self.sel_proj, 0, 1.0, ph_p, DF_D, self.sel_h.ptr, DF_RANK, DF_RANK, DF_D, n_pred_tot, cap_m, skp, s)?;
             let (sh_p, pcb, scb, np_i, ot_p, oq_p) = (
                 self.sel_h.ptr, self.pred_cb, self.succ_cb, npred as i32, self.out_toks.ptr, self.out_q.ptr,
             );
-            l1(&self.k.selector_walk, bs as u32, 256, s, &mut args![anc_p, cid_p, cval_p, sh_p, pcb, scb, tp_p, gr_p, un_p, np_i, ot_p, oq_p])?;
+            l1(&self.k.selector_walk, bs as u32, 256, s, &mut args![anc_p, cid_p, cval_p, sh_p, pcb, scb, tp_p, gr_p, un_p, tpp_p, np_i, ot_p, oq_p])?;
+            if df_prof {
+                s.sync()?;
+                let t_sel = tsel0.elapsed().as_secs_f64();
+                if bs >= 32 {
+                    eprintln!("df-prof bs={bs} B={bsz} sub={use_sub} (V={lm_n}): lay={:.2}ms attn={:.2}ms head={:.2}ms topk={:.2}ms sel={:.2}ms tot={:.2}ms",
+                        t_lay*1e3, t_attn*1e3, t_head*1e3, t_tk*1e3, t_sel*1e3, (t_lay+t_attn+t_head+t_tk+t_sel)*1e3);
+                }
+            }
         }
         if capturing {
             let g = s.end_capture()?;
@@ -485,36 +602,269 @@ impl DFlash2 {
         }
         unsafe {
             cuda::dtoh_async(self.h_out_toks.ptr, self.out_toks.ptr, n_pred_tot * 4, s)?;
+            cuda::dtoh_async(self.h_out_q.ptr, self.out_q.ptr, n_pred_tot * DF_TOPK * 4, s)?;
             if any_temp {
                 cuda::dtoh_async(self.h_cand_ids.ptr, self.cand_ids.ptr, n_pred_tot * DF_TOPK * 4, s)?;
-                cuda::dtoh_async(self.h_out_q.ptr, self.out_q.ptr, n_pred_tot * DF_TOPK * 4, s)?;
             }
         }
         s.sync()?;
         let toks = unsafe { std::slice::from_raw_parts(self.h_out_toks.ptr as *const i32, n_pred_tot) };
         let cids = if any_temp { unsafe { std::slice::from_raw_parts(self.h_cand_ids.ptr as *const i32, n_pred_tot * DF_TOPK) } } else { &[] };
-        let qs = if any_temp { unsafe { std::slice::from_raw_parts(self.h_out_q.ptr as *const f32, n_pred_tot * DF_TOPK) } } else { &[] };
+        let qs = unsafe { std::slice::from_raw_parts(self.h_out_q.ptr as *const f32, n_pred_tot * DF_TOPK) };
         let mut res = Vec::with_capacity(bs);
         for b in 0..bs {
             let mut dt = Vec::with_capacity(npred);
             let mut dc = Vec::with_capacity(if any_temp { npred } else { 0 });
-            let mut dq = Vec::with_capacity(if any_temp { npred } else { 0 });
+            let mut dq = Vec::with_capacity(npred);
             for e in 0..npred {
                 let row = b * npred + e;
                 dt.push(toks[row] as u32);
+                let mut qa = [0f32; DF_TOPK];
+                for c in 0..DF_TOPK { qa[c] = qs[row * DF_TOPK + c]; }
+                dq.push(qa);
                 if any_temp {
                     let mut ca = [0u32; DF_TOPK];
-                    let mut qa = [0f32; DF_TOPK];
-                    for c in 0..DF_TOPK {
-                        ca[c] = cids[row * DF_TOPK + c] as u32;
-                        qa[c] = qs[row * DF_TOPK + c];
-                    }
+                    for c in 0..DF_TOPK { ca[c] = cids[row * DF_TOPK + c] as u32; }
                     dc.push(ca);
-                    dq.push(qa);
                 }
             }
             res.push((dt, dc, dq));
         }
         Ok(res)
+    }
+
+    /// Run DFlash2 draft forward + DDTree best-first conditional tree construction (`tree_b` <= 16 nodes, node 0 = anchor).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree(
+        &mut self,
+        reqs: &[(usize, usize, u32, f32, bool, f32)],
+        bsz_req: usize,
+        tree_b: usize,
+        use_sub: bool,
+        embed_ptr: u64,
+        lm_head: (usize, u64, u64, f32),
+        tc: &Tc,
+        skp: u64,
+        s: &Stream,
+    ) -> R<Vec<DraftTree>> {
+        let bs = reqs.len();
+        if bs == 0 { return Ok(vec![]); }
+        let bsz = bsz_req.clamp(2, self.block_size);
+        let tb = tree_b.clamp(2, TREE_MAX);
+        let npred = bsz - 1;
+        let m = bs * bsz;
+        let n_pred_tot = bs * npred;
+        if m > self.max_blk { return Err(format!("dflash draft_tree: {m} > max_blk {}", self.max_blk).into()); }
+        unsafe {
+            let base = self.h_in.ptr;
+            let p_anc = std::slice::from_raw_parts_mut(base as *mut i32, bs);
+            let p_tmp = std::slice::from_raw_parts_mut(base.add(self.off_temps) as *mut f32, bs);
+            let p_grd = std::slice::from_raw_parts_mut(base.add(self.off_greedy) as *mut i32, bs);
+            let p_pos = std::slice::from_raw_parts_mut(base.add(self.off_rpos) as *mut i32, m);
+            let p_slt = std::slice::from_raw_parts_mut(base.add(self.off_rslot) as *mut i32, m);
+            for (bi, &(slot, pos0, anc, temp, is_g, _)) in reqs.iter().enumerate() {
+                p_anc[bi] = anc as i32;
+                p_tmp[bi] = temp * self.q_tscale;
+                p_grd[bi] = is_g as i32;
+                for j in 0..bsz {
+                    p_pos[bi * bsz + j] = (pos0 + j) as i32;
+                    p_slt[bi * bsz + j] = slot as i32;
+                }
+            }
+            cuda::htod_async(self.d_in.ptr, base, self.off_rslot + m * 4, s)?;
+        }
+        let d_base = self.d_in.ptr;
+        let anc_p = d_base;
+        let tp_p = d_base + self.off_temps as u64;
+        let gr_p = d_base + self.off_greedy as u64;
+        let rpos_p = d_base + self.off_rpos as u64;
+        let rslot_p = d_base + self.off_rslot as u64;
+        let use_sub = use_sub && self.df_sub_head.is_some() && self.df_sub_ids.is_some();
+        let gkey = (bs, bsz, tb, use_sub);
+        let (mut capturing, mut replayed) = (false, false);
+        if self.use_graph {
+            if let Some(g) = self.tree_graphs.get(&gkey) { s.launch_graph(g)?; replayed = true; }
+            else if self.tree_graphs.len() < 64 { s.begin_capture()?; capturing = true; }
+        }
+        if !replayed {
+            let mm = m as u32;
+            let b_i = bsz as i32;
+            let mask_i = DF_MASK_ID;
+            let (x_p, res_p, x2_p) = (self.x.ptr, self.res.ptr, self.x2.ptr);
+            l2(&self.k.embed_block, ((DF_D / 256) as u32, mm), 256, s, &mut args![embed_ptr, anc_p, mask_i, b_i, x_p])?;
+            let (ifr, kv_cap_) = (self.inv_freq.ptr, self.kv_cap as i32);
+            let cap_m = 4 * self.mmax;
+            for li in 0..DF_NL {
+                let l = &self.layers[li];
+                if li == 0 {
+                    let nw = l.in_norm;
+                    l1(&self.k.rmsnorm_bf16, mm, 256, s, &mut args![x_p, nw, x2_p, res_p])?;
+                } else {
+                    let nw = l.in_norm;
+                    l1(&self.k.add_rmsnorm, mm, 256, s, &mut args![x_p, res_p, nw, x2_p])?;
+                }
+                tc.dense(l.ac_proj.fmt, l.ac_proj.w, l.ac_proj.sc, l.ac_proj.ws2, x2_p, DF_D, self.coeff.ptr, 512, 512, DF_D, m, cap_m, skp, s)?;
+                let (cf_p, base_p, s0, f0) = (self.coeff.ptr, l.ac_base, 0i32, 0i32);
+                l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![x2_p, cf_p, base_p, b_i, s0, f0, x_p])?;
+                tc.multi(
+                    l.q.fmt,
+                    &[
+                        (l.q.w, l.q.sc, l.q.ws2, DF_D, self.dq.ptr, DF_D),
+                        (l.k.w, l.k.sc, l.k.ws2, 256, self.dk.ptr, 256),
+                        (l.v.w, l.v.sc, l.v.ws2, 256, self.dv.ptr, 256),
+                    ],
+                    x_p, DF_D, DF_D, m, cap_m, skp, s,
+                )?;
+                let (dq, dk, dv, qn, kn, qo, kc, vc) = (self.dq.ptr, self.dk.ptr, self.dv.ptr, l.qn, l.kn, self.qout.ptr, self.kc[li].ptr, self.vc[li].ptr);
+                l2(&self.k.attn_prep, (18, mm), 128, s, &mut args![dq, dk, dv, qn, kn, ifr, rpos_p, rslot_p, kv_cap_, qo, kc, vc])?;
+                let aout = self.aout.ptr;
+                if m <= 16 {
+                    let tmp_p = self.df_logits.ptr;
+                    let ns = 4i32;
+                    unsafe { self.k.attn_sk.launch((2, mm, ns as u32), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, tmp_p])?; }
+                    l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
+                } else if bs >= 8 && bsz <= 10 {
+                    let f = if bsz <= 6 { &self.k.attn_blk6 } else { &self.k.attn_blk10 };
+                    l2(f, (2, bs as u32), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, b_i, aout])?;
+                } else {
+                    l2(&self.k.attn, (2, mm), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, aout])?;
+                }
+                tc.dense(l.o.fmt, l.o.w, l.o.sc, l.o.ws2, aout, DF_D, self.proj_f32.ptr, DF_D, DF_D, DF_D, m, cap_m, skp, s)?;
+                let (pf_p, s1, f1) = (self.proj_f32.ptr, 1i32, 1i32);
+                l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![pf_p, cf_p, base_p, b_i, s1, f1, x_p])?;
+                let pnw = l.post_norm;
+                l1(&self.k.add_rmsnorm, mm, 256, s, &mut args![x_p, res_p, pnw, x2_p])?;
+                tc.dense(l.mc_proj.fmt, l.mc_proj.w, l.mc_proj.sc, l.mc_proj.ws2, x2_p, DF_D, self.coeff.ptr, 512, 512, DF_D, m, cap_m, skp, s)?;
+                let mbase = l.mc_base;
+                l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![x2_p, cf_p, mbase, b_i, s0, f0, x_p])?;
+                tc.multi(
+                    l.gate.fmt,
+                    &[(l.gate.w, l.gate.sc, l.gate.ws2, DF_I, self.mg.ptr, DF_I), (l.up.w, l.up.sc, l.up.ws2, DF_I, self.mu.ptr, DF_I)],
+                    x_p, DF_D, DF_D, m, cap_m, skp, s,
+                )?;
+                let (mg_p, mu_p, mact_p) = (self.mg.ptr, self.mu.ptr, self.mact.ptr);
+                l2(&self.k.swiglu, ((DF_I / 256) as u32, mm), 256, s, &mut args![mg_p, mu_p, mact_p])?;
+                tc.dense(l.down.fmt, l.down.w, l.down.sc, l.down.ws2, mact_p, DF_I, self.proj_f32.ptr, DF_D, DF_D, DF_I, m, cap_m, skp, s)?;
+                l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![pf_p, cf_p, mbase, b_i, s1, f1, x_p])?;
+            }
+            let fnw = self.final_norm;
+            l1(&self.k.add_rmsnorm, mm, 256, s, &mut args![x_p, res_p, fnw, x2_p])?;
+            let ph_p = self.pred_h.ptr;
+            l2(&self.k.gather_pred, ((DF_D / 256) as u32, n_pred_tot as u32), 256, s, &mut args![x2_p, b_i, ph_p])?;
+            let (lm_fmt, lm_w, lm_sc, lm_ws2, lm_n, sub_p) = if use_sub {
+                let h = self.df_sub_head.as_ref().unwrap();
+                (h.fmt, h.w, h.sc, h.ws2, h.n, self.df_sub_ids.as_ref().unwrap().ptr)
+            } else {
+                match &self.df_head {
+                    Some(h) => (h.fmt, h.w, h.sc, h.ws2, crate::model::VOCAB, 0u64),
+                    None => (lm_head.0, lm_head.1, lm_head.2, lm_head.3, crate::model::VOCAB, 0u64),
+                }
+            };
+            tc.dense(lm_fmt, lm_w, lm_sc, lm_ws2, ph_p, DF_D, self.df_logits.ptr, lm_n | crate::tc::BF16_OUT, lm_n, DF_D, n_pred_tot, cap_m, skp, s)?;
+            let (lg_p, v_i, ti_p, tv_p, cid_p, cval_p) = (self.df_logits.ptr, lm_n as i32, self.tmp_ids.ptr, self.tmp_vals.ptr, self.cand_ids.ptr, self.cand_vals.ptr);
+            l2(&self.k.topk16_p1_bf16, (DF_TOPK_CH as u32, n_pred_tot as u32), 256, s, &mut args![lg_p, v_i, ti_p, tv_p])?;
+            l1(&self.k.topk16_p2, n_pred_tot as u32, 256, s, &mut args![ti_p, tv_p, cid_p, cval_p, sub_p])?;
+            tc.dense(crate::tc::BF16, self.sel_proj, 0, 1.0, ph_p, DF_D, self.sel_h.ptr, DF_RANK, DF_RANK, DF_D, n_pred_tot, cap_m, skp, s)?;
+            let (sh_p, pcb, scb, np_i, tb_i) = (self.sel_h.ptr, self.pred_cb, self.succ_cb, npred as i32, tb as i32);
+            if self.refine_en {
+                let (rt_p, rk_p, p1i, p1v, p1s) = (self.ref_toks.ptr, self.ref_k.ptr, self.p1_ids.ptr, self.p1_vals.ptr, self.p1_sel.ptr);
+                let (tau_f, maxu_i) = (self.refine_tau, self.refine_max as i32);
+                l1(&self.k.refine_prep, bs as u32, 128, s, &mut args![anc_p, cid_p, cval_p, sh_p, pcb, scb, tp_p, gr_p, np_i, mask_i, tau_f, maxu_i, rt_p, rk_p, p1i, p1v, p1s])?;
+                l2(&self.k.embed_tokens, ((DF_D / 256) as u32, mm), 256, s, &mut args![embed_ptr, rt_p, x_p])?;
+                for li in 0..DF_NL {
+                    let l = &self.layers[li];
+                    if li == 0 {
+                        let nw = l.in_norm;
+                        l1(&self.k.rmsnorm_bf16, mm, 256, s, &mut args![x_p, nw, x2_p, res_p])?;
+                    } else {
+                        let nw = l.in_norm;
+                        l1(&self.k.add_rmsnorm, mm, 256, s, &mut args![x_p, res_p, nw, x2_p])?;
+                    }
+                    tc.dense(l.ac_proj.fmt, l.ac_proj.w, l.ac_proj.sc, l.ac_proj.ws2, x2_p, DF_D, self.coeff.ptr, 512, 512, DF_D, m, cap_m, skp, s)?;
+                    let (cf_p, base_p, s0, f0) = (self.coeff.ptr, l.ac_base, 0i32, 0i32);
+                    l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![x2_p, cf_p, base_p, b_i, s0, f0, x_p])?;
+                    tc.multi(
+                        l.q.fmt,
+                        &[
+                            (l.q.w, l.q.sc, l.q.ws2, DF_D, self.dq.ptr, DF_D),
+                            (l.k.w, l.k.sc, l.k.ws2, 256, self.dk.ptr, 256),
+                            (l.v.w, l.v.sc, l.v.ws2, 256, self.dv.ptr, 256),
+                        ],
+                        x_p, DF_D, DF_D, m, cap_m, skp, s,
+                    )?;
+                    let (dq, dk, dv, qn, kn, qo, kc, vc) = (self.dq.ptr, self.dk.ptr, self.dv.ptr, l.qn, l.kn, self.qout.ptr, self.kc[li].ptr, self.vc[li].ptr);
+                    l2(&self.k.attn_prep, (18, mm), 128, s, &mut args![dq, dk, dv, qn, kn, ifr, rpos_p, rslot_p, kv_cap_, qo, kc, vc])?;
+                    let aout = self.aout.ptr;
+                    if m <= 16 {
+                        let tmp_p = self.df_logits.ptr;
+                        let ns = 4i32;
+                        unsafe { self.k.attn_sk.launch((2, mm, ns as u32), (256, 1, 1), 0, s.s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, tmp_p])?; }
+                        l2(&self.k.attn_sk_red, (16, mm), 128, s, &mut args![tmp_p, ns, aout])?;
+                    } else {
+                        l2(&self.k.attn, (2, mm), 256, s, &mut args![qo, kc, vc, rpos_p, rslot_p, kv_cap_, aout])?;
+                    }
+                    tc.dense(l.o.fmt, l.o.w, l.o.sc, l.o.ws2, aout, DF_D, self.proj_f32.ptr, DF_D, DF_D, DF_D, m, cap_m, skp, s)?;
+                    let (pf_p, s1, f1) = (self.proj_f32.ptr, 1i32, 1i32);
+                    l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![pf_p, cf_p, base_p, b_i, s1, f1, x_p])?;
+                    let pnw = l.post_norm;
+                    l1(&self.k.add_rmsnorm, mm, 256, s, &mut args![x_p, res_p, pnw, x2_p])?;
+                    tc.dense(l.mc_proj.fmt, l.mc_proj.w, l.mc_proj.sc, l.mc_proj.ws2, x2_p, DF_D, self.coeff.ptr, 512, 512, DF_D, m, cap_m, skp, s)?;
+                    let mbase = l.mc_base;
+                    l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![x2_p, cf_p, mbase, b_i, s0, f0, x_p])?;
+                    tc.multi(
+                        l.gate.fmt,
+                        &[(l.gate.w, l.gate.sc, l.gate.ws2, DF_I, self.mg.ptr, DF_I), (l.up.w, l.up.sc, l.up.ws2, DF_I, self.mu.ptr, DF_I)],
+                        x_p, DF_D, DF_D, m, cap_m, skp, s,
+                    )?;
+                    let (mg_p, mu_p, mact_p) = (self.mg.ptr, self.mu.ptr, self.mact.ptr);
+                    l2(&self.k.swiglu, ((DF_I / 256) as u32, mm), 256, s, &mut args![mg_p, mu_p, mact_p])?;
+                    tc.dense(l.down.fmt, l.down.w, l.down.sc, l.down.ws2, mact_p, DF_I, self.proj_f32.ptr, DF_D, DF_D, DF_I, m, cap_m, skp, s)?;
+                    l2(&self.k.grouped_conv, ((DF_D / 256) as u32, mm), 256, s, &mut args![pf_p, cf_p, mbase, b_i, s1, f1, x_p])?;
+                }
+                l1(&self.k.add_rmsnorm, mm, 256, s, &mut args![x_p, res_p, fnw, x2_p])?;
+                l2(&self.k.gather_pred, ((DF_D / 256) as u32, n_pred_tot as u32), 256, s, &mut args![x2_p, b_i, ph_p])?;
+                tc.dense(lm_fmt, lm_w, lm_sc, lm_ws2, ph_p, DF_D, self.df_logits.ptr, lm_n | crate::tc::BF16_OUT, lm_n, DF_D, n_pred_tot, cap_m, skp, s)?;
+                l2(&self.k.topk16_p1_bf16, (DF_TOPK_CH as u32, n_pred_tot as u32), 256, s, &mut args![lg_p, v_i, ti_p, tv_p])?;
+                l1(&self.k.topk16_p2, n_pred_tot as u32, 256, s, &mut args![ti_p, tv_p, cid_p, cval_p, sub_p])?;
+                tc.dense(crate::tc::BF16, self.sel_proj, 0, 1.0, ph_p, DF_D, self.sel_h.ptr, DF_RANK, DF_RANK, DF_D, n_pred_tot, cap_m, skp, s)?;
+                l1(&self.k.refine_merge, n_pred_tot as u32, 128, s, &mut args![rk_p, np_i, p1i, p1v, p1s, cid_p, cval_p, sh_p])?;
+            }
+            let (tt, tp, td, tm, tq) = (self.t_tok.ptr, self.t_par.ptr, self.t_dep.ptr, self.t_msk.ptr, self.t_q.ptr);
+            l1(&self.k.selector_tree, bs as u32, 256, s, &mut args![anc_p, cid_p, cval_p, sh_p, pcb, scb, tp_p, gr_p, np_i, tb_i, tt, tp, td, tm, tq])?;
+        }
+        if capturing {
+            let g = s.end_capture()?;
+            s.launch_graph(&g)?;
+            self.tree_graphs.insert(gkey, g);
+        }
+        let ntot = bs * tb;
+        let chunk = ntot * 4;
+        unsafe {
+            let hb = self.h_t_out.ptr;
+            cuda::dtoh_async(hb, self.t_tok.ptr, chunk, s)?;
+            cuda::dtoh_async(hb.add(chunk), self.t_par.ptr, chunk, s)?;
+            cuda::dtoh_async(hb.add(2 * chunk), self.t_dep.ptr, chunk, s)?;
+            cuda::dtoh_async(hb.add(3 * chunk), self.t_msk.ptr, chunk, s)?;
+            cuda::dtoh_async(hb.add(4 * chunk), self.t_q.ptr, chunk, s)?;
+        }
+        s.sync()?;
+        let mut out = Vec::with_capacity(bs);
+        unsafe {
+            let hb = self.h_t_out.ptr;
+            let rt = std::slice::from_raw_parts(hb as *const i32, ntot);
+            let rp = std::slice::from_raw_parts(hb.add(chunk) as *const i32, ntot);
+            let rd = std::slice::from_raw_parts(hb.add(2 * chunk) as *const i32, ntot);
+            let rm = std::slice::from_raw_parts(hb.add(3 * chunk) as *const u32, ntot);
+            let rq = std::slice::from_raw_parts(hb.add(4 * chunk) as *const f32, ntot);
+            for bi in 0..bs {
+                let mut tr = DraftTree { n: tb, toks: [0; TREE_MAX], par: [-1; TREE_MAX], dep: [0; TREE_MAX], msk: [0; TREE_MAX], q: [0.0; TREE_MAX] };
+                for u in 0..tb {
+                    let i = bi * tb + u;
+                    tr.toks[u] = rt[i] as u32; tr.par[u] = rp[i]; tr.dep[u] = rd[i]; tr.msk[u] = rm[i]; tr.q[u] = rq[i];
+                }
+                out.push(tr);
+            }
+        }
+        Ok(out)
     }
 }

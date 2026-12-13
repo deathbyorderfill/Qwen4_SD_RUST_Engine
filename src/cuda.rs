@@ -39,6 +39,7 @@ extern "C" {
     fn cuMemcpyDtoH_v2(dst: *mut c_void, src: CUdeviceptr, n: usize) -> CUresult;
     fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: CUdeviceptr, n: usize, s: CUstream) -> CUresult;
     fn cuMemsetD8_v2(dst: CUdeviceptr, v: u8, n: usize) -> CUresult;
+    fn cuMemsetD8Async(dst: CUdeviceptr, v: u8, n: usize, s: CUstream) -> CUresult;
     fn cuMemcpyDtoDAsync_v2(dst: CUdeviceptr, src: CUdeviceptr, n: usize, s: CUstream) -> CUresult;
     fn cuMemAllocHost_v2(p: *mut *mut c_void, bytes: usize) -> CUresult;
     fn cuMemFreeHost(p: *mut c_void) -> CUresult;
@@ -270,6 +271,9 @@ pub unsafe fn htod_async(dst: CUdeviceptr, src: *const u8, n: usize, s: &Stream)
 }
 pub unsafe fn dtoh_async(dst: *mut u8, src: CUdeviceptr, n: usize, s: &Stream) -> Result<()> {
     ck(cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, n, s.s), "cuMemcpyDtoHAsync")
+}
+pub fn zero_async(dst: u64, n: usize, s: &Stream) -> Result<()> {
+    unsafe { ck(cuMemsetD8Async(dst, 0, n, s.s), "cuMemsetD8Async") }
 }
 impl Stream {
     pub fn null() -> Stream { Stream { s: std::ptr::null_mut() } }

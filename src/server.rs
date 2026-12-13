@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub temperature: f32, pub stop_ids: Vec<u32>, pub top_p: f32, pub top_k: usize, pub seed: Option<u64> }
+pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub temperature: f32, pub stop_ids: Vec<u32>, pub top_p: f32, pub top_k: usize, pub seed: Option<u64>,
+                       /// `</think>` id when generation starts inside a thinking block (enables the repetition guard there).
+                       pub think_end: Option<u32> }
 #[derive(Default, Clone)]
 pub struct GenStats { pub prefill_s: f64, pub decode_s: f64, pub rounds: u64, pub drafted: u64, pub accepted: u64, pub cached: u64 }
 pub trait Engine: Send + Sync {
@@ -145,7 +147,8 @@ impl Server {
                              temperature: body.get("temperature").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32, stop_ids: self.eos.clone(),
                              top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(0.95) as f32,
                              top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(20),
-                             seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64) };
+                             seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64),
+                             think_end: if eff != "off" { self.think_end } else { None } };
         let thinking = eff != "off";
         let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
         let tools = body.get("tools").and_then(|x| x.as_arr()).unwrap_or(&[]);

@@ -1,0 +1,133 @@
+{
+  "label": "ferrite_v6_dflash2_b8",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "high",
+    "max_tokens": 16384
+  },
+  "single": {
+    "math_aime": {
+      "prompt_tokens": 86,
+      "completion_tokens": 1614,
+      "wall_s": 11.086,
+      "ttft_s": 0.087,
+      "decode_s": 10.999,
+      "e2e_tps": 145.59,
+      "decode_tps": 146.66,
+      "reasoning_chars": 1933,
+      "content_chars": 1732,
+      "finish_reason": "stop",
+      "tail": "operatorname{lcm}(8,1000)=1000$, $\\operatorname{lcm}(1000,2000)=2000$, $\\operatorname{lcm}(2000,8)=2000$. \u2713\n\n**Answer: 70**"
+    },
+    "coding_lsm": {
+      "prompt_tokens": 92,
+      "completion_tokens": 16384,
+      "wall_s": 177.487,
+      "ttft_s": 0.087,
+      "decode_s": 177.4,
+      "e2e_tps": 92.31,
+      "decode_tps": 92.35,
+      "reasoning_chars": 60434,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "tail": ""
+    },
+    "debug_concurrency": {
+      "prompt_tokens": 283,
+      "completion_tokens": 16384,
+      "wall_s": 186.131,
+      "ttft_s": 0.134,
+      "decode_s": 185.997,
+      "e2e_tps": 88.02,
+      "decode_tps": 88.08,
+      "reasoning_chars": 59305,
+      "content_chars": 0,
+      "finish_reason": "length",
+      "tail": ""
+    },
+    "prose_consensus": {
+      "prompt_tokens": 82,
+      "completion_tokens": 5256,
+      "wall_s": 66.452,
+      "ttft_s": 0.085,
+      "decode_s": 66.367,
+      "e2e_tps": 79.09,
+      "decode_tps": 79.18,
+      "reasoning_chars": 14232,
+      "content_chars": 8065,
+      "finish_reason": "stop",
+      "tail": "d quorums based on region proximity) or adopt a Spanner-like architecture where consensus is decoupled from commit timestamps via atomic clocks. Standard Raft/Multi-Paxos will perform poorly; EPaxos will be too complex to maintain reliably."
+    }
+  },
+  "batch_c4": {
+    "wall_s": 207.266,
+    "total_completion_tokens": 29585,
+    "agg_tps": 142.74,
+    "mean_per_req_e2e_tps": 66.39,
+    "runs": {
+      "c4_math": {
+        "prompt_tokens": 65,
+        "completion_tokens": 2917,
+        "wall_s": 40.184,
+        "ttft_s": 0.289,
+        "decode_s": 39.895,
+        "e2e_tps": 72.59,
+        "decode_tps": 73.09,
+        "reasoning_chars": 3150,
+        "content_chars": 3379,
+        "finish_reason": "stop",
+        "tail": "^2)(a^2+2ab+2b^2)$, so $a^4+4b^4$ is prime only when $b = 1, a=1$ or $a=1,b=1$-type degenerate cases occur \u2014 this is why $n^4+4$ is prime only for $n=1$."
+      },
+      "c4_code_rust": {
+        "prompt_tokens": 61,
+        "completion_tokens": 7903,
+        "wall_s": 111.994,
+        "ttft_s": 0.135,
+        "decode_s": 111.86,
+        "e2e_tps": 70.57,
+        "decode_tps": 70.64,
+        "reasoning_chars": 19558,
+        "content_chars": 8020,
+        "finish_reason": "stop",
+        "tail": "me indices \u2014 same complexity, more bookkeeping.\n- Complexity: `get`/`put` are O(1) expected (HashMap); memory is bounded by `capacity` after warm-up thanks to the free list.\n\nRun with `cargo test` in a crate containing this as `src/lib.rs`."
+      },
+      "c4_systems": {
+        "prompt_tokens": 57,
+        "completion_tokens": 2381,
+        "wall_s": 54.921,
+        "ttft_s": 0.356,
+        "decode_s": 54.565,
+        "e2e_tps": 43.35,
+        "decode_tps": 43.62,
+        "reasoning_chars": 2791,
+        "content_chars": 7191,
+        "finish_reason": "stop",
+        "tail": "l to a \"shared-memory queue\" model, `io_uring` transforms I/O from a series of interrupts and context switches into a stream of cache-friendly memory writes, effectively eliminating the syscall bottleneck for modern NVMe and network speeds."
+      },
+      "c4_algo": {
+        "prompt_tokens": 66,
+        "completion_tokens": 16384,
+        "wall_s": 207.263,
+        "ttft_s": 0.134,
+        "decode_s": 207.129,
+        "e2e_tps": 79.05,
+        "decode_tps": 79.1,
+        "reasoning_chars": 56135,
+        "content_chars": 0,
+        "finish_reason": "length",
+        "tail": ""
+      }
+    }
+  },
+  "single_summary": {
+    "total_completion_tokens": 39638,
+    "total_wall_s": 441.156,
+    "weighted_decode_tps": 89.93,
+    "weighted_e2e_tps": 89.85,
+    "mean_decode_tps": 101.57,
+    "mean_e2e_tps": 101.25,
+    "mean_ttft_s": 0.098
+  }
+}
