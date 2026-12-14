@@ -1,32 +1,38 @@
 #!/usr/bin/env bash
-# Launch ferrite-qwen4 on DGX Spark GB10 (sm_121a) with segregated model/format presets:
-#   ./scripts/deploy.sh                 # default: darkfrost (NVFP4) if present, else base (NVFP4)
-#   ./scripts/deploy.sh darkfrost       # Dark-Frost-35B-NVFP4 (strict NVFP4 MoE path)
-#   ./scripts/deploy.sh base            # Qwen4-35B-A3B-NVFP4  (strict NVFP4 MoE path; alias: nvfp4)
-#   ./scripts/deploy.sh nvfp2           # Qwen4-35B-A3B-H32-SF4D64 (strict 2.625 bpw SF4D MoE path; alias: sf4d)
-#   ./scripts/deploy.sh nvfp2-5090      # RTX 5090 (32 GiB): H32-SF4D64 + host-RAM PLE + 4x128k slots (~26.5 GiB VRAM)
+# Launch ferrite-qwen4 with strictly segregated hardware (DGX Spark vs RTX 5090) & MoE format (NVFP4 vs NVFP2/SF4D) presets.
+#
+# DGX Spark GB10 (sm_121a, 121.6 GiB unified, PLE on GPU, 8x264k slots):
+#   ./scripts/deploy.sh                   # default: darkfrost (NVFP4) if present, else base (NVFP4)
+#   ./scripts/deploy.sh darkfrost         # DGX Spark + Dark-Frost-35B-NVFP4       (strict FERRITE_MOE_MODE=nvfp4)
+#   ./scripts/deploy.sh base              # DGX Spark + Qwen4-35B-A3B-NVFP4        (strict FERRITE_MOE_MODE=nvfp4; alias: nvfp4)
+#   ./scripts/deploy.sh nvfp2-spark       # DGX Spark + Qwen4-35B-A3B-H32-SF4D64   (strict FERRITE_MOE_MODE=nvfp2; alias: nvfp2)
+#
+# RTX 5090 (sm_120a, 32 GiB GDDR7, PLE in Host RAM via FERRITE_PLE_GPU=0):
+#   ./scripts/deploy.sh nvfp2-5090        # RTX 5090 + Qwen4-35B-A3B-H32-SF4D64    (4x128k slots, ~26.5 GiB VRAM; alias: 5090)
+#   ./scripts/deploy.sh base-5090         # RTX 5090 + Qwen4-35B-A3B-NVFP4         (2x128k slots, ~29.0 GiB VRAM)
+#   ./scripts/deploy.sh darkfrost-5090    # RTX 5090 + Dark-Frost-35B-NVFP4        (2x128k slots, ~29.0 GiB VRAM)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN="${FERRITE_BIN:-$ROOT_DIR/target/release/ferrite-qwen4}"
 
-if [[ ! -x "$BIN" ]]; then
-    echo "Building release binary..."
-    (cd "$ROOT_DIR" && cargo build --release)
-fi
-
 PRESET="${1:-${FERRITE_PRESET:-auto}}"
+TARGET_HW="DGX Spark (sm_121a)"
+BUILD_ARCH="${FERRITE_ARCH:-sm_121a}"
+
 case "$PRESET" in
-    darkfrost|dark-frost)
+    darkfrost|dark-frost|darkfrost-spark)
         FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Dark-Frost-35B-NVFP4}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
+        export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
         ;;
-    base|nvfp4|fp4)
+    base|nvfp4|fp4|base-spark|nvfp4-spark)
         FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
+        export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
         ;;
-    nvfp2|sf4d|fp2)
+    nvfp2|nvfp2-spark|sf4d|sf4d-spark|fp2)
         if [[ -z "${FERRITE_MODEL:-}" ]]; then
             if [[ -d "$HOME/models/Qwen4-35B-A3B-H32-SF4D64" ]]; then
                 FERRITE_MODEL="$HOME/models/Qwen4-35B-A3B-H32-SF4D64"
@@ -35,12 +41,35 @@ case "$PRESET" in
             fi
         fi
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp2}"
+        export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
         ;;
     nvfp2-5090|sf4d-5090|5090)
+        TARGET_HW="RTX 5090 32GiB (sm_120a)"
+        BUILD_ARCH="${FERRITE_ARCH:-sm_120a}"
         FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-H32-SF4D64}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp2}"
         export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-0}"
         export FERRITE_SLOTS="${FERRITE_SLOTS:-4}"
+        export FERRITE_MAXPOS="${FERRITE_MAXPOS:-131072}"
+        export FERRITE_MMAX="${FERRITE_MMAX:-2048}"
+        ;;
+    base-5090|nvfp4-5090)
+        TARGET_HW="RTX 5090 32GiB (sm_120a)"
+        BUILD_ARCH="${FERRITE_ARCH:-sm_120a}"
+        FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
+        FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
+        export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-0}"
+        export FERRITE_SLOTS="${FERRITE_SLOTS:-2}"
+        export FERRITE_MAXPOS="${FERRITE_MAXPOS:-131072}"
+        export FERRITE_MMAX="${FERRITE_MMAX:-2048}"
+        ;;
+    darkfrost-5090|dark-frost-5090)
+        TARGET_HW="RTX 5090 32GiB (sm_120a)"
+        BUILD_ARCH="${FERRITE_ARCH:-sm_120a}"
+        FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Dark-Frost-35B-NVFP4}"
+        FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
+        export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-0}"
+        export FERRITE_SLOTS="${FERRITE_SLOTS:-2}"
         export FERRITE_MAXPOS="${FERRITE_MAXPOS:-131072}"
         export FERRITE_MMAX="${FERRITE_MMAX:-2048}"
         ;;
@@ -56,27 +85,37 @@ case "$PRESET" in
         else
             FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-auto}"
         fi
+        export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
+        ;;
+    -h|--help|help)
+        sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
         ;;
     *)
-        echo "Usage: $0 [darkfrost|base|nvfp4|nvfp2|sf4d|nvfp2-5090]" >&2
+        echo "Usage: $0 [darkfrost|base|nvfp2-spark|nvfp2-5090|base-5090|darkfrost-5090]" >&2
         exit 1
         ;;
 esac
+
+if [[ ! -x "$BIN" ]]; then
+    echo "Building release binary for $TARGET_HW (FERRITE_ARCH=$BUILD_ARCH)..."
+    (cd "$ROOT_DIR" && FERRITE_ARCH="$BUILD_ARCH" cargo build --release)
+fi
 
 if [[ ! -d "$FERRITE_MODEL" ]]; then
     echo "Error: model directory not found: $FERRITE_MODEL" >&2
     exit 1
 fi
+
 export FERRITE_MODEL
 export FERRITE_MOE_MODE
-echo "ferrite deploy: preset=$PRESET moe_mode=$FERRITE_MOE_MODE model=$FERRITE_MODEL"
 export FERRITE_DFLASH_DIR="${FERRITE_DFLASH_DIR:-$HOME/models/Qwen4-35B-A3B-Dflash2}"
 export FERRITE_SPEC="${FERRITE_SPEC:-dflash2}"
 export FERRITE_DF_BLOCK="${FERRITE_DF_BLOCK:-8}"
 export FERRITE_DF_ADAPTIVE="${FERRITE_DF_ADAPTIVE:-1}"
 export FERRITE_PLD="${FERRITE_PLD:-1}"
 
-# Selective mixed precision (verified 98.7% GSM8K-150 & 258k Needle PASS):
+# Selective mixed precision (lossless MX8 defaults):
 # NVFP4 for mix_out, GDN z, shared expert; MXFP8 for qkv, attn q/k/v, HC, lm_head.
 export FERRITE_DENSE_FP4="${FERRITE_DENSE_FP4:-0}"
 export FERRITE_DENSE_MX8="${FERRITE_DENSE_MX8:-1}"
@@ -87,7 +126,7 @@ export FERRITE_HC_MX8="${FERRITE_HC_MX8:-1}"
 export FERRITE_HEAD_MX8="${FERRITE_HEAD_MX8:-1}"
 export FERRITE_HC_UPPERM="${FERRITE_HC_UPPERM:-1}"
 
-# 8 concurrent 264k-context slots with MMAX=4096 prefill & CUDA-graphed row-invariant decode/verify
+# Default DGX Spark 8x264k slots (overridden above for RTX 5090 32 GiB presets)
 export FERRITE_SLOTS="${FERRITE_SLOTS:-8}"
 export FERRITE_MAXPOS="${FERRITE_MAXPOS:-264192}"
 export FERRITE_MMAX="${FERRITE_MMAX:-4096}"
@@ -101,4 +140,5 @@ export FERRITE_LOAD_THREADS="${FERRITE_LOAD_THREADS:-4}"
 HOST="${FERRITE_HOST:-0.0.0.0:30000}"
 MODEL_NAME="${FERRITE_SERVED_MODEL:-qwen4}"
 
+echo "ferrite deploy: target=\"$TARGET_HW\" preset=$PRESET moe_mode=$FERRITE_MOE_MODE ple_gpu=$FERRITE_PLE_GPU slots=${FERRITE_SLOTS}x${FERRITE_MAXPOS} mmax=$FERRITE_MMAX model=$FERRITE_MODEL"
 exec "$BIN" serve "$HOST" "$MODEL_NAME"

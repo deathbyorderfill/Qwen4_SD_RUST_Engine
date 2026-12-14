@@ -58,11 +58,14 @@ docker run --rm --gpus all --memory=88g --memory-swap=88g \
     --dst /models/Qwen4-35B-A3B-H32-SF4D64 \
     --mode sf64 --damp 0.50
 
-# 3. Serve with ferrite-qwen4 (segregated preset)
-./scripts/deploy.sh nvfp2        # H32-SF4D64 (strict FERRITE_MOE_MODE=nvfp2)
-# Or switch back cleanly anytime:
-./scripts/deploy.sh darkfrost    # Dark-Frost-35B-NVFP4 (default, strict FERRITE_MOE_MODE=nvfp4)
-./scripts/deploy.sh base         # Qwen4-35B-A3B-NVFP4  (strict FERRITE_MOE_MODE=nvfp4)
+# 3. Serve with ferrite-qwen4 (segregated hardware & format presets)
+./scripts/deploy.sh nvfp2-spark     # DGX Spark GB10 (sm_121a): H32-SF4D64, PLE on GPU, 8x264k slots (~34.2 GiB weights)
+./scripts/deploy.sh nvfp2-5090      # RTX 5090 32 GiB (sm_120a): H32-SF4D64, PLE in Host RAM, 4x128k slots (~26.5 GiB total VRAM)
+# Or switch back cleanly to NVFP4 anytime:
+./scripts/deploy.sh darkfrost       # DGX Spark default: Dark-Frost-35B-NVFP4 (strict FERRITE_MOE_MODE=nvfp4)
+./scripts/deploy.sh base            # DGX Spark: Base Qwen4-35B-A3B-NVFP4     (strict FERRITE_MOE_MODE=nvfp4)
+./scripts/deploy.sh base-5090       # RTX 5090:  Base Qwen4-35B-A3B-NVFP4     (PLE in Host RAM, 2x128k)
+./scripts/deploy.sh darkfrost-5090  # RTX 5090:  Dark-Frost-35B-NVFP4         (PLE in Host RAM, 2x128k)
 ```
 
 ---

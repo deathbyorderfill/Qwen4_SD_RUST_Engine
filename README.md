@@ -53,7 +53,7 @@ Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at
 ## Quickstart
 
 ### Prerequisites
-- NVIDIA Blackwell GPU (`sm_121a`, e.g., DGX Spark GB10) with CUDA Toolkit (`nvcc`)
+- NVIDIA Blackwell GPU: **DGX Spark GB10** (`sm_121a`, default) or **RTX 5090 32 GiB** (`FERRITE_ARCH=sm_120a`) with CUDA Toolkit (`nvcc`)
 - Rust toolchain (`cargo`, `rustc`)
 - Hugging Face CLI (`pip install -U "huggingface_hub[cli]"`)
 
@@ -63,11 +63,16 @@ Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at
 # 1. Download base Qwen4-35B-A3B-NVFP4 + DFlash2 (~45 GiB)
 ./scripts/download_models.sh
 
-# 2. Build release binary
+# 2. Build release binary (DGX Spark default sm_121a; on RTX 5090 add FERRITE_ARCH=sm_120a)
 cargo build --release
 
-# 3. Serve on http://0.0.0.0:30000 (auto-uses ~/models/Dark-Frost-35B-NVFP4 if present, else ~/models/Qwen4-35B-A3B-NVFP4)
-./scripts/deploy.sh
+# 3. Serve on http://0.0.0.0:30000 using segregated hardware + MoE format presets:
+./scripts/deploy.sh                 # DGX Spark default: Dark-Frost-35B-NVFP4 (strict NVFP4)
+./scripts/deploy.sh base            # DGX Spark: Base Qwen4-35B-A3B-NVFP4     (strict NVFP4)
+./scripts/deploy.sh nvfp2-spark     # DGX Spark: H32-SF4D64 2.625 bpw         (strict NVFP2/SF4D, 8x264k, PLE on GPU)
+./scripts/deploy.sh nvfp2-5090      # RTX 5090:  H32-SF4D64 2.625 bpw         (strict NVFP2/SF4D, 4x128k, PLE in RAM, ~26.5 GiB VRAM)
+./scripts/deploy.sh base-5090       # RTX 5090:  Base Qwen4-35B-A3B-NVFP4     (strict NVFP4, 2x128k, PLE in RAM, ~29.0 GiB VRAM)
+./scripts/deploy.sh darkfrost-5090  # RTX 5090:  Dark-Frost-35B-NVFP4         (strict NVFP4, 2x128k, PLE in RAM, ~29.0 GiB VRAM)
 ```
 
 OpenAI-compatible endpoints: `/v1/models`, `/v1/chat/completions` (streaming SSE, `<think>` reasoning, and `<tool_call>` parsing), and `/tokenize`.
@@ -85,7 +90,8 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 
 ### Optional Modes
 - **Native MTP (single checkpoint, no DFlash2):** set `FERRITE_SPEC=mtp FERRITE_SPEC_K=3` before `./scripts/deploy.sh`.
-- **2-Bit MoE (`H16-NVFP2-Dual-G8`):** see [docs/NVFP2_H16_D8.md](docs/NVFP2_H16_D8.md) and [scripts/quantize_h16_nvfp2_d8.py](scripts/quantize_h16_nvfp2_d8.py).
+- **2.625-Bit MoE (`H32-SF4D64`, recommended low-bit):** see [docs/H32_SF4D_2P6B.md](docs/H32_SF4D_2P6B.md) and [scripts/quantize_h32_sf4d.py](scripts/quantize_h32_sf4d.py).
+- **Legacy 2-Bit MoE (`H16-NVFP2-Dual-G8`):** see [docs/NVFP2_H16_D8.md](docs/NVFP2_H16_D8.md) and [scripts/quantize_h16_nvfp2_d8.py](scripts/quantize_h16_nvfp2_d8.py).
 
 ## Verification & Self-Tests
 
