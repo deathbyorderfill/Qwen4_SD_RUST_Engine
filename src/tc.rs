@@ -13,6 +13,8 @@ pub const FP4: usize = 1;
 pub const FP2D8: usize = 2;
 pub const MX8: usize = 3;
 pub const Q2G32: usize = 4;
+pub const SF4D32: usize = 5;
+pub const SF4D64: usize = 6;
 /// Set bit 30 on `ldy` to request direct BF16 output (encoded as negative `ldy` in CUDA kernels).
 pub const BF16_OUT: usize = 1 << 30;
 #[inline] fn enc_ldy(ldy: usize) -> i32 {
@@ -410,7 +412,7 @@ impl Tc {
                 }
             }
         }
-        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2"] {
+        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_warp_moe_sf4d5_gu_sw_c1", "tc_warp_moe_sf4d5_gu_sw_c8", "tc_warp_moe_sf4d6_gu_sw_c1", "tc_warp_moe_sf4d6_gu_sw_c8", "tc_warp_moe_sf4d5_dn_h32_c1", "tc_warp_moe_sf4d5_dn_h32_c8", "tc_warp_moe_sf4d6_dn_h32_c1", "tc_warp_moe_sf4d6_dn_h32_c8", "tc_warp_moe_sf4d5_dn_c1", "tc_warp_moe_sf4d5_dn_c8", "tc_warp_moe_sf4d6_dn_c1", "tc_warp_moe_sf4d6_dn_c8", "tc_moe_sf4d5_dn_h32", "tc_moe_sf4d6_dn_h32", "tc_moe_sf4d5_dn", "tc_moe_sf4d6_dn", "tc_pmoe_sf4d5_g1", "tc_pmoe_sf4d5_g0", "tc_pmoe_sf4d6_g1", "tc_pmoe_sf4d6_g0", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2"] {
             f.insert(n.into(), m.func(n)?);
         }
         for mm in [1usize, 4, 8, 12, 16, 24, 32] {
@@ -1003,15 +1005,21 @@ impl Tc {
     pub fn moe(&self, gu: bool, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
         self.moe_f(FP4, gu, ep, ent, nexp, prs, x, y, m, s)
     }
-    /// Fused NVFP4 Gate+Up+SwiGLU directly into eact (eliminates gu_out DRAM traffic + moe_swiglu_b!)
+    pub fn warp_moe_maxm(&self) -> usize { self.warp_moe_maxm }
+    /// Fused NVFP4 / SF4D Gate+Up+SwiGLU directly into eact (eliminates gu_out DRAM traffic + moe_swiglu_b!)
     pub fn can_moe_swiglu(&self, fmt: usize, m: usize) -> bool {
-        if fmt == FP4 && m <= self.warp_moe_maxm && env_bool("FERRITE_MOE_SWIGLU", true) { return true; }
+        if (fmt == FP4 || fmt == SF4D32 || fmt == SF4D64) && m <= self.warp_moe_maxm && env_bool("FERRITE_MOE_SWIGLU", true) { return true; }
         fmt == FP4 && m >= self.tiled_min && self.pipe >= 2 && self.moe_nvf4_mma && !self.gx_moe(m) && env_bool("FERRITE_MOE_SWIGLU", true)
     }
-    pub fn moe_gu_swiglu(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, m: usize, s: &Stream) -> R<()> {
+    pub fn moe_gu_swiglu(&self, fmt: usize, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, m: usize, s: &Stream) -> R<()> {
         let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
         if m <= self.warp_moe_maxm {
-            let f = &self.f[if m <= 1 { "tc_warp_moe4_gu_sw_c1" } else { "tc_warp_moe4_gu_sw_c8" }];
+            let kname = match fmt {
+                SF4D32 => if m <= 1 { "tc_warp_moe_sf4d5_gu_sw_c1" } else { "tc_warp_moe_sf4d5_gu_sw_c8" },
+                SF4D64 => if m <= 1 { "tc_warp_moe_sf4d6_gu_sw_c1" } else { "tc_warp_moe_sf4d6_gu_sw_c8" },
+                _ => if m <= 1 { "tc_warp_moe4_gu_sw_c1" } else { "tc_warp_moe4_gu_sw_c8" },
+            };
+            let f = &self.f[kname];
             unsafe { f.launch((64, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, eact])?; }
             return Ok(());
         }
@@ -1045,11 +1053,33 @@ impl Tc {
         Ok(())
     }
 
-    /// fmt 1 = NVFP4 experts, fmt 2 = native NVFP2-Dual-G8 experts (-33% DRAM), fmt 0 = BF16 experts (native MTP)
+    /// fmt 1 = NVFP4 experts, fmt 2 = native NVFP2-Dual-G8 experts (-33% DRAM), fmt 5/6 = H32-SF4D32/64 (-42% to -47% DRAM), fmt 0 = BF16
+    pub fn moe_dn_sf4d(&self, fmt: usize, do_h32: bool, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
+        let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
+        let y = if bfo != 0 { self.dn_bf } else { y };
+        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        let b = if fmt == SF4D64 { 6 } else { 5 };
+        if m <= self.warp_moe_maxm {
+            let suf = if do_h32 { "_h32" } else { "" };
+            let f = &self.f[&format!("tc_moe_sf4d{b}_dn{suf}")];
+            unsafe { f.launch((16, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
+            return Ok(());
+        }
+        let f = &self.f[&format!("tc_pmoe_sf4d{b}_g0")];
+        unsafe { f.launch((16, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
+        Ok(())
+    }
     pub fn moe_f(&self, fmt: usize, gu: bool, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
         let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
         let y = if bfo != 0 && !gu { self.dn_bf } else { y };
         let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        if fmt == SF4D32 || fmt == SF4D64 {
+            let b = if fmt == SF4D64 { 6 } else { 5 };
+            let nb = if gu { 8 } else { 16 };
+            let f = &self.f[&format!("tc_pmoe_sf4d{b}_g{}", gu as i32)];
+            unsafe { f.launch((nb, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
+            return Ok(());
+        }
         if fmt == FP4 && !gu && m <= self.warp_moe_dn_maxm {
             let f = &self.f[if m <= 1 { "tc_warp_moe4_dn_c1" } else { "tc_warp_moe4_dn_c8" }];
             unsafe { f.launch((256, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }

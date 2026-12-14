@@ -117,6 +117,8 @@ struct Layer {
     dn_fmt: usize,
     gu_h16: bool,
     dn_h16: bool,
+    gu_h32: bool,
+    dn_h32: bool,
 }
 struct Ple {
     key: u64,
@@ -193,7 +195,7 @@ struct Kb {
     qprep: Func, qpool: Func, qsel: Func, qscore_tc: Func, qscore_tc_x: Func, qscore_graph: Func, qtopk: Func, qtopk256: Func,
     ple_apply_tree: Func, ple_commit_tree: Func, gdn_conv_tree: Func, gdn_treewy: Func, gdn_commit_tree_all: Func, gdn_conv_commit_tree_all: Func,
     attn_prep_tree: Func, attn_tc_tree: Func, attn_kv_compact_tree: Func, qsa_prep_tree: Func,
-    topk: Func, topk_h16: Func, sgate_dot: Func, router_gate_mma: Func, swiglu: Func, swiglu_h16: Func, shared_swiglu: Func, ple: Func, ple_commit: Func, pleg: Func,
+    topk: Func, topk_h16: Func, topk_h32: Func, sgate_dot: Func, router_gate_mma: Func, swiglu: Func, swiglu_h16: Func, swiglu_h32: Func, shared_swiglu: Func, ple: Func, ple_commit: Func, pleg: Func,
     gather: Func, argmax: Func, argmax_bf16: Func, skred: Func, tk64_p1: Func, tk64_p2: Func, tk_hist: Func, tk_collect: Func, tk_hist_bf16: Func, tk_collect_bf16: Func, tk_rank: Func, h2_rescore: Func,
     rms: Func, addst: Func, gsd: Func, btab: Func, amaxp: Func, lerp: Func,
 }
@@ -341,12 +343,33 @@ impl Model {
                 .and_then(|ti| if ti.shape.len() == 2 { Some(ti.shape[1]) } else { None }).unwrap_or(0);
             if gu_wk == D / 4 && gu_sk == D / 8 { layer_gu_fmt[li] = crate::tc::FP2D8; }
             if dn_wk == MOE_I / 4 && dn_sk == MOE_I / 8 { layer_dn_fmt[li] = crate::tc::FP2D8; }
+            if gu_wk == D * 9 / 32 && gu_sk == D / 64 { layer_gu_fmt[li] = crate::tc::SF4D32; }
+            if gu_wk == D * 5 / 16 && gu_sk == D / 64 { layer_gu_fmt[li] = crate::tc::SF4D64; }
+            if dn_wk == MOE_I * 9 / 32 && dn_sk == MOE_I / 64 { layer_dn_fmt[li] = crate::tc::SF4D32; }
+            if dn_wk == MOE_I * 5 / 16 && dn_sk == MOE_I / 64 { layer_dn_fmt[li] = crate::tc::SF4D64; }
             if gu_wk == D / 4 && gu_sk == D / 16 { layer_lm20[li] = true; is_any_lm20 = true; }
         }
         let is_lm20 = is_any_lm20;
         let n_gu_fp2 = layer_gu_fmt.iter().filter(|&&f| f == crate::tc::FP2D8).count();
         let n_dn_fp2 = layer_dn_fmt.iter().filter(|&&f| f == crate::tc::FP2D8).count();
-        let use_h16 = (n_gu_fp2 > 0 || n_dn_fp2 > 0) && allow_h16;
+        let n_gu_sf4d = layer_gu_fmt.iter().filter(|&&f| f == crate::tc::SF4D32 || f == crate::tc::SF4D64).count();
+        let n_dn_sf4d = layer_dn_fmt.iter().filter(|&&f| f == crate::tc::SF4D32 || f == crate::tc::SF4D64).count();
+        let moe_mode = std::env::var("FERRITE_MOE_MODE").unwrap_or_else(|_| "auto".into()).to_ascii_lowercase();
+        match moe_mode.as_str() {
+            "auto" | "" => {}
+            "nvfp4" | "fp4" => {
+                if n_gu_fp2 > 0 || n_dn_fp2 > 0 || n_gu_sf4d > 0 || n_dn_sf4d > 0 || is_lm20 {
+                    return Err(format!("FERRITE_MOE_MODE=nvfp4 refused non-NVFP4 checkpoint (fp2d8={n_gu_fp2}/{n_dn_fp2}, sf4d={n_gu_sf4d}/{n_dn_sf4d})").into());
+                }
+            }
+            "nvfp2" | "sf4d" | "fp2" => {
+                if n_gu_fp2 == 0 && n_dn_fp2 == 0 && n_gu_sf4d == 0 && n_dn_sf4d == 0 && !is_lm20 {
+                    return Err(format!("FERRITE_MOE_MODE={moe_mode} requires an NVFP2/SF4D quantized checkpoint, got pure NVFP4").into());
+                }
+            }
+            other => return Err(format!("unknown FERRITE_MOE_MODE={other} (expected auto|nvfp4|nvfp2|sf4d)").into()),
+        }
+        let use_h16 = ((n_gu_fp2 > 0 || n_dn_fp2 > 0) && allow_h16) || n_gu_sf4d > 0 || n_dn_sf4d > 0;
         let is_temp = |n: &str| {
             if !n.starts_with("model.language_model.") || !n.ends_with(".weight") { return false; }
             if is_lm20 && n.contains(".mlp.experts.") { return true; }
@@ -470,6 +493,8 @@ impl Model {
                 dn_fmt,
                 gu_h16: gu_fmt == crate::tc::FP2D8 && allow_h16,
                 dn_h16: dn_fmt == crate::tc::FP2D8 && allow_h16,
+                gu_h32: gu_fmt == crate::tc::SF4D32 || gu_fmt == crate::tc::SF4D64,
+                dn_h32: dn_fmt == crate::tc::SF4D32 || dn_fmt == crate::tc::SF4D64,
             });
         }
         // PLE (layer 1): 128 FP8 E4M3 shards x [1250028, 128] + scalar F32 weight_scale
@@ -537,6 +562,8 @@ impl Model {
                 dn_fmt: crate::tc::BF16,
                 gu_h16: false,
                 dn_h16: false,
+                gu_h32: false,
+                dn_h32: false,
             };
             let ep4 = if env_bool("FERRITE_MTP_FP4", true) {
                 let t0 = Instant::now();
@@ -618,7 +645,7 @@ impl Model {
             s.sync()?;
             eprintln!("ferrite: expanded NVFP2 lm20 experts -> bit-exact E2M1 ({nl} layers) in {:.2} s", t_lm20.elapsed().as_secs_f64());
         }
-        eprintln!("ferrite: Model::load complete in {:.2} s (ple_gpu={ple_gpu}, mtp={want_mtp}, fp2d8_gu={n_gu_fp2}/{nl}, fp2d8_dn={n_dn_fp2}/{nl}, h16={use_h16}, lm20={is_lm20})", t_load.elapsed().as_secs_f64());
+        eprintln!("ferrite: Model::load complete in {:.2} s (ple_gpu={ple_gpu}, mtp={want_mtp}, fp2d8_gu={n_gu_fp2}/{nl}, fp2d8_dn={n_dn_fp2}/{nl}, sf4d_gu={n_gu_sf4d}/{nl}, sf4d_dn={n_dn_sf4d}/{nl}, h16={use_h16}, lm20={is_lm20})", t_load.elapsed().as_secs_f64());
         let mut vl: Vec<usize> = (0..layers.len()).collect();
         let mut loop_marks = vec![];
         let loop_alpha = std::env::var("FERRITE_LOOP_ALPHA").ok().and_then(|x| x.parse::<f32>().ok()).unwrap_or(1.0);
@@ -680,7 +707,7 @@ impl Model {
             gdn_treewy: f(if gdn_fp16 { "gdn_treewy_h16_b" } else { "gdn_treewy_b" })?,
             gdn_commit_tree_all: f(if gdn_fp16 { "gdn_commit_tree_all_h16_b" } else { "gdn_commit_tree_all_b" })?, gdn_conv_commit_tree_all: f("gdn_conv_commit_tree_all_b")?,
             attn_prep_tree: f("attn_prep_tree_b")?, attn_tc_tree: f("attn_tc_tree_b")?, attn_kv_compact_tree: f("attn_kv_compact_tree_b")?, qsa_prep_tree: f("qsa_prep_tree_b")?,
-            topk: f("moe_topk_b")?, topk_h16: f("moe_topk_h16_b")?, sgate_dot: f("sgate_dot_b")?, router_gate_mma: f("router_gate_mma_b")?, swiglu: f("moe_swiglu_b")?, swiglu_h16: f("moe_swiglu_h16_b")?, shared_swiglu: f("shared_swiglu_b")?, ple: f("ple_apply_b")?, ple_commit: f("ple_commit_b")?, pleg: f("ple_gather_b")?,
+            topk: f("moe_topk_b")?, topk_h16: f("moe_topk_h16_b")?, topk_h32: f("moe_topk_h32_b")?, sgate_dot: f("sgate_dot_b")?, router_gate_mma: f("router_gate_mma_b")?, swiglu: f("moe_swiglu_b")?, swiglu_h16: f("moe_swiglu_h16_b")?, swiglu_h32: f("moe_swiglu_h32_b")?, shared_swiglu: f("shared_swiglu_b")?, ple: f("ple_apply_b")?, ple_commit: f("ple_commit_b")?, pleg: f("ple_gather_b")?,
             gather: f("gather_rows")?, argmax: f("argmax_b")?, argmax_bf16: f("argmax_b_bf16")?, skred: f("splitk_reduce")?,
             tk64_p1: f("target_topk64_p1")?, tk64_p2: f("target_topk64_p2")?, tk_hist: f("target_tk_hist")?, tk_collect: f("target_tk_collect")?, tk_hist_bf16: f("target_tk_hist_bf16")?, tk_collect_bf16: f("target_tk_collect_bf16")?, tk_rank: f("target_tk_rank")?, h2_rescore: f("h2_rescore_mx8_b")?,
             rms: f("rmsnorm_rows")?, addst: f("mtp_add_streams")?, gsd: f("gather_sd")?, btab: f("bf16_tab_gemv")?, amaxp: f("argmax_p")?, lerp: f("loop_lerp_b")?,
@@ -1482,11 +1509,12 @@ impl Model {
         let seg_le8 = (0..nseg).all(|i| seg[3 * i + 1] - seg[3 * i] <= 8);
         let gkey = (m, nl, nseg | ((want_tk as usize) << 16) | ((head2 as usize) << 17) | ((seg_le8 as usize) << 18) | ((cur_gbuf & 1) << 19) | ((use_lazy_gdn as usize) << 20) | ((use_lg_bf16 as usize) << 21), any_long, verify);
         let (mut capturing, mut replayed) = (false, false);
+        let cal_dir = std::env::var("FERRITE_CAL_DUMP").ok().filter(|v| !v.is_empty());
         let tapping = taps_row().is_some();
         // path choices below that depend on "being captured" must be the graphed ones while tapping
         let tap_cap = tapping && bt.graphs.is_some() && m <= bt.graph_max && !use_wy;
         if let Some(gs) = &bt.graphs {
-            if m <= bt.graph_max && !use_wy && !tapping {
+            if m <= bt.graph_max && !use_wy && !tapping && cal_dir.is_none() {
                 if let Some(g) = gs.borrow().get(&gkey) { s.launch_graph(g)?; replayed = true; }
                 if !replayed && gs.borrow().len() < 512 { s.begin_capture()?; capturing = true; }
             }
@@ -1878,7 +1906,9 @@ impl Model {
                     b.rlog.ptr, b.slog.ptr, l.experts.ptr, b.mixed.ptr, b.mixed_h16.ptr, b.gu_out.ptr, b.eact.ptr, b.dn_out.ptr,
                     0u64, 0u64, b.wts.ptr, b.ids.ptr,
                 );
-                if l.gu_h16 {
+                if l.gu_h32 {
+                    launch(&kb.topk_h32, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids])?;
+                } else if l.gu_h16 {
                     launch(&kb.topk_h16, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids])?;
                 } else {
                     launch(&kb.topk, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, guo, ea, dno, gtab, dtab, wt, ids])?;
@@ -1891,16 +1921,18 @@ impl Model {
                 }
                 let tc = bt.tc.as_ref().ok_or("Qwen4 routed MoE requires FERRITE_TC=1")?;
                 tc.moe_group(b.ids.ptr, m * MOE_TOPK, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, s)?;
-                let mx_moe = if l.gu_h16 { mxh } else { mx };
+                let mx_moe = if l.gu_h32 || l.gu_h16 { mxh } else { mx };
                 let (sgo, suo, sact) = (b.sgo.ptr, b.suo.ptr, b.sact.ptr);
                 let mut nv4_act: Option<(u64, u64)> = None;
-                if !tapping && !l.gu_h16 && !l.dn_h16 && tc.can_gx_moe_sw(l.gu_fmt, m) {
+                let mut fused_gu = false;
+                if !tapping && cal_dir.is_none() && !l.gu_h16 && !l.dn_h16 && !l.gu_h32 && !l.dn_h32 && tc.can_gx_moe_sw(l.gu_fmt, m) {
                     nv4_act = Some(tc.moe_gu_sw_nv4(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, m, s)?);
                     self.mark("exp_gu")?;
                     launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
                     self.mark("swiglu")?;
-                } else if !l.gu_h16 && !l.dn_h16 && tc.can_moe_swiglu(l.gu_fmt, m) {
-                    tc.moe_gu_swiglu(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?;
+                } else if !l.gu_h16 && !l.dn_h16 && (!l.dn_h32 || m <= tc.warp_moe_maxm()) && tc.can_moe_swiglu(l.gu_fmt, m) {
+                    tc.moe_gu_swiglu(l.gu_fmt, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?;
+                    fused_gu = true;
                     self.mark("exp_gu")?;
                     launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
                     self.mark("swiglu")?;
@@ -1908,12 +1940,30 @@ impl Model {
                     tc.moe_f(l.gu_fmt, true, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, guo, m, s)?;
                     self.mark("exp_gu")?;
                     let gbf: i32 = tc.bf16out as i32;
-                    let sw_fn = if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
+                    let sw_fn = if l.dn_h32 { &kb.swiglu_h32 } else if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
                     launch2(sw_fn, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
                     self.mark("swiglu")?;
                 }
+                if let Some(ref cdir) = cal_dir {
+                    use std::io::Write;
+                    self.s.sync()?;
+                    let mut buf_mx = vec![0u8; m * D * 2];
+                    let mut buf_id = vec![0u8; m * MOE_TOPK * 4];
+                    let mut buf_ea = vec![0u8; m * MOE_ACT_TOT * 2];
+                    unsafe {
+                        cuda::dtoh_raw(buf_mx.as_mut_ptr(), mx, buf_mx.len())?;
+                        cuda::dtoh_raw(buf_id.as_mut_ptr(), ids, buf_id.len())?;
+                        cuda::dtoh_raw(buf_ea.as_mut_ptr(), ea, buf_ea.len())?;
+                    }
+                    std::fs::OpenOptions::new().create(true).append(true).open(format!("{cdir}/L{wl:02}_mixed.bin"))?.write_all(&buf_mx)?;
+                    std::fs::OpenOptions::new().create(true).append(true).open(format!("{cdir}/L{wl:02}_ids.bin"))?.write_all(&buf_id)?;
+                    std::fs::OpenOptions::new().create(true).append(true).open(format!("{cdir}/L{wl:02}_eact.bin"))?.write_all(&buf_ea)?;
+                }
                 if let Some((xq_dn, xs_dn)) = nv4_act {
                     pending_acc = tc.moe_dn_from_nv4(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, xq_dn, xs_dn, dno, m, s)?;
+                } else if l.dn_h32 {
+                    tc.moe_dn_sf4d(l.dn_fmt, fused_gu, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                    pending_acc = 0;
                 } else if !l.dn_h16 && tc.can_moe_dn_acc(l.dn_fmt, m) {
                     tc.moe_dn_acc(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, wt, dno, m, s)?;
                     pending_acc = -1;
@@ -2582,25 +2632,33 @@ impl Model {
                     b.rlog.ptr, b.slog.ptr, l.experts.ptr, b.mixed.ptr, b.mixed_h16.ptr, b.gu_out.ptr, b.eact.ptr, b.dn_out.ptr,
                     0u64, 0u64, b.wts.ptr, b.ids.ptr,
                 );
-                if l.gu_h16 {
+                if l.gu_h32 {
+                    launch(&kb.topk_h32, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids])?;
+                } else if l.gu_h16 {
                     launch(&kb.topk_h16, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, mxh, guo, ea, dno, gtab, dtab, wt, ids])?;
                 } else {
                     launch(&kb.topk, mm, MOE_NE as u32, 0, s, &mut args![rl, sl, ep, mx, guo, ea, dno, gtab, dtab, wt, ids])?;
                 }
                 let tc = bt.tc.as_ref().ok_or("Qwen4 routed MoE requires FERRITE_TC=1")?;
                 tc.moe_group(b.ids.ptr, m * MOE_TOPK, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, s)?;
-                let mx_moe = if l.gu_h16 { mxh } else { mx };
+                let mx_moe = if l.gu_h32 || l.gu_h16 { mxh } else { mx };
                 let (sgo, suo, sact) = (b.sgo.ptr, b.suo.ptr, b.sact.ptr);
-                if !l.gu_h16 && !l.dn_h16 && tc.can_moe_swiglu(l.gu_fmt, m) {
-                    tc.moe_gu_swiglu(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?;
+                let mut fused_gu = false;
+                if !l.gu_h16 && !l.dn_h16 && (!l.dn_h32 || m <= tc.warp_moe_maxm()) && tc.can_moe_swiglu(l.gu_fmt, m) {
+                    tc.moe_gu_swiglu(l.gu_fmt, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?;
+                    fused_gu = true;
                     launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
                 } else {
                     tc.moe_f(l.gu_fmt, true, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, guo, m, s)?;
                     let gbf: i32 = tc.bf16out as i32;
-                    let sw_fn = if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
+                    let sw_fn = if l.dn_h32 { &kb.swiglu_h32 } else if l.dn_h16 { &kb.swiglu_h16 } else { &kb.swiglu };
                     launch2(sw_fn, (((MOE_SWIGLU_TOT + 255) / 256) as u32, mm), 256, 0, s, &mut args![guo, ea, sgo, suo, sact, gbf])?;
                 }
-                tc.moe_f(l.dn_fmt, false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                if l.dn_h32 {
+                    tc.moe_dn_sf4d(l.dn_fmt, fused_gu, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                } else {
+                    tc.moe_f(l.dn_fmt, false, ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?;
+                }
                 self.glin(&l.sd, b.sact.ptr, MOE_I, b.sd_out.ptr, D | crate::tc::BF16_OUT, m)?;
                 pending = true;
             }
@@ -4146,5 +4204,36 @@ pub fn test_tree(view: &str, oracle_path: &str) -> R<()> {
             println!("  FIRST DIFF at {first}: ref={} got={} (ref_margin={:.4})", ref_toks[first], gen[first], ref_margins.get(first).copied().unwrap_or(-1.0));
         }
     }
+    Ok(())
+}
+
+/// dump-moe-cal <tokens.u32> <out_dir>: runs calibration sequences (seq_len=2048) and dumps per-layer MoE inputs/ids/eact.
+pub fn dump_moe_cal(view: &str, tok_path: &str, out_dir: &str) -> R<()> {
+    let raw = std::fs::read(tok_path)?;
+    if raw.len() % 4 != 0 { return Err("tokens.u32 length not multiple of 4".into()); }
+    let toks: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    std::fs::create_dir_all(out_dir)?;
+    // Clean any old files in out_dir
+    for li in 0..NL {
+        let _ = std::fs::remove_file(format!("{out_dir}/L{li:02}_mixed.bin"));
+        let _ = std::fs::remove_file(format!("{out_dir}/L{li:02}_ids.bin"));
+        let _ = std::fs::remove_file(format!("{out_dir}/L{li:02}_eact.bin"));
+    }
+    std::env::set_var("FERRITE_CAL_DUMP", out_dir);
+    let seq_len = env_usize("FERRITE_CAL_SEQ", 2048);
+    let mut m = Model::load(view)?;
+    m.enable_batch(1, ((seq_len + 64 + 4095) / 4096) * 4096, seq_len)?;
+    let t0 = Instant::now();
+    let mut nseq = 0usize;
+    for chunk in toks.chunks(seq_len) {
+        if chunk.len() < 128 { break; }
+        m.reset_slot(0)?;
+        let rows: Vec<Row> = chunk.iter().enumerate().map(|(p, &t)| Row { slot: 0, tok: t, pos: p, logits: p + 1 == chunk.len() }).collect();
+        m.forward(&rows)?;
+        nseq += 1;
+        eprintln!("dump-moe-cal: finished seq {nseq} ({} tok) in {:.1}s", nseq * chunk.len(), t0.elapsed().as_secs_f64());
+    }
+    std::env::remove_var("FERRITE_CAL_DUMP");
+    println!("dump-moe-cal DONE: {nseq} seqs -> {out_dir} in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
