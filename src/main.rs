@@ -257,6 +257,7 @@ fn main() {
         "test-rowdep" => model::test_rowdep(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
         "bench-pass" => model::bench_pass(&view),
         "prefill-hash" => model::prefill_hash(&view),
+        "dump-moe-cal" => model::dump_moe_cal(&view, a.get(2).map(|s| s.as_str()).unwrap_or(""), a.get(3).map(|s| s.as_str()).unwrap_or("")),
         "test-tools" => tools::selftest(),
         "test-tc" => tc::test(&arg_view),
         "test-qsa" => model::test_qsa(),
