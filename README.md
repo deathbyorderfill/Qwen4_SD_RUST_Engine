@@ -59,20 +59,33 @@ Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at
 
 ### Download, Build & Serve
 
+#### DGX Spark GB10 (`sm_121a`, 121.6 GiB unified, PLE on GPU, `8×264k` slots)
 ```bash
-# 1. Download base Qwen4-35B-A3B-NVFP4 + DFlash2 (~45 GiB)
-./scripts/download_models.sh
-
-# 2. Build release binary (DGX Spark default sm_121a; on RTX 5090 add FERRITE_ARCH=sm_120a)
+# Build (auto-detects sm_121a via nvidia-smi)
 cargo build --release
 
-# 3. Serve on http://0.0.0.0:30000 using segregated hardware + MoE format presets:
-./scripts/deploy.sh                 # DGX Spark default: Dark-Frost-35B-NVFP4 (strict NVFP4)
-./scripts/deploy.sh base            # DGX Spark: Base Qwen4-35B-A3B-NVFP4     (strict NVFP4)
-./scripts/deploy.sh nvfp2-spark     # DGX Spark: H32-SF4D64 2.625 bpw         (strict NVFP2/SF4D, 8x264k, PLE on GPU)
-./scripts/deploy.sh nvfp2-5090      # RTX 5090:  H32-SF4D64 2.625 bpw         (strict NVFP2/SF4D, 4x128k, PLE in RAM, ~26.5 GiB VRAM)
-./scripts/deploy.sh base-5090       # RTX 5090:  Base Qwen4-35B-A3B-NVFP4     (strict NVFP4, 2x128k, PLE in RAM, ~29.0 GiB VRAM)
-./scripts/deploy.sh darkfrost-5090  # RTX 5090:  Dark-Frost-35B-NVFP4         (strict NVFP4, 2x128k, PLE in RAM, ~29.0 GiB VRAM)
+# Option 1: NVFP4 (Base or Dark-Frost)
+./scripts/download_models.sh base
+./scripts/deploy.sh                 # Default: Dark-Frost-35B-NVFP4 if present, else Base NVFP4
+./scripts/deploy.sh base            # Explicit Base Qwen4-35B-A3B-NVFP4 (strict NVFP4)
+
+# Option 2: H32-SF4D64 (2.625 bpw MoE, -7.0 GiB VRAM, +7–18% faster prose/editing/multi-stream)
+./scripts/download_models.sh nvfp2  # downloads sdworld/Qwen4-35B-A3B-H32-SF4D64 + DFlash2 -> ~/models
+./scripts/deploy.sh nvfp2-spark     # strict NVFP2/SF4D path, PLE on GPU, 8x264k slots
+```
+
+#### RTX 5090 32 GiB (`sm_120a`, PLE in Host RAM via `FERRITE_PLE_GPU=0`, needs ~24+ GiB system RAM)
+```bash
+# Build (auto-detects sm_120a via nvidia-smi)
+cargo build --release
+
+# Option 1 (Recommended for 5090): H32-SF4D64 2.625 bpw (~15.1 GiB weights, ~26.5 GiB total w/ 4x128k slots)
+./scripts/download_models.sh nvfp2 /workspace/models
+./scripts/deploy.sh nvfp2-5090      # auto-finds ~/models or /workspace/models (strict NVFP2/SF4D)
+
+# Option 2: Base NVFP4 or Dark-Frost NVFP4 (~29.0 GiB total w/ 2x128k slots)
+./scripts/download_models.sh base /workspace/models
+./scripts/deploy.sh base-5090       # or ./scripts/deploy.sh darkfrost-5090
 ```
 
 OpenAI-compatible endpoints: `/v1/models`, `/v1/chat/completions` (streaming SSE, `<think>` reasoning, and `<tool_call>` parsing), and `/tokenize`.

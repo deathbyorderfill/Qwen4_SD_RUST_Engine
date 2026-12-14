@@ -21,23 +21,35 @@ PRESET="${1:-${FERRITE_PRESET:-auto}}"
 TARGET_HW="DGX Spark (sm_121a)"
 BUILD_ARCH="${FERRITE_ARCH:-sm_121a}"
 
+find_model_dir() {
+    local name="$1"
+    if [[ -d "$HOME/models/$name" ]]; then
+        echo "$HOME/models/$name"
+    elif [[ -d "/workspace/models/$name" ]]; then
+        echo "/workspace/models/$name"
+    else
+        echo "$HOME/models/$name"
+    fi
+}
+
 case "$PRESET" in
     darkfrost|dark-frost|darkfrost-spark)
-        FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Dark-Frost-35B-NVFP4}"
+        FERRITE_MODEL="${FERRITE_MODEL:-$(find_model_dir Dark-Frost-35B-NVFP4)}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
         export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
         ;;
     base|nvfp4|fp4|base-spark|nvfp4-spark)
-        FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
+        FERRITE_MODEL="${FERRITE_MODEL:-$(find_model_dir Qwen4-35B-A3B-NVFP4)}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
         export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
         ;;
     nvfp2|nvfp2-spark|sf4d|sf4d-spark|fp2)
         if [[ -z "${FERRITE_MODEL:-}" ]]; then
-            if [[ -d "$HOME/models/Qwen4-35B-A3B-H32-SF4D64" ]]; then
-                FERRITE_MODEL="$HOME/models/Qwen4-35B-A3B-H32-SF4D64"
+            local_sf4d="$(find_model_dir Qwen4-35B-A3B-H32-SF4D64)"
+            if [[ -d "$local_sf4d" ]]; then
+                FERRITE_MODEL="$local_sf4d"
             else
-                FERRITE_MODEL="$HOME/models/Qwen4-35B-A3B-NVFP2-H16-D8-Edge4DN4"
+                FERRITE_MODEL="$(find_model_dir Qwen4-35B-A3B-NVFP2-H16-D8-Edge4DN4)"
             fi
         fi
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp2}"
@@ -46,7 +58,7 @@ case "$PRESET" in
     nvfp2-5090|sf4d-5090|5090)
         TARGET_HW="RTX 5090 32GiB (sm_120a)"
         BUILD_ARCH="${FERRITE_ARCH:-sm_120a}"
-        FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-H32-SF4D64}"
+        FERRITE_MODEL="${FERRITE_MODEL:-$(find_model_dir Qwen4-35B-A3B-H32-SF4D64)}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp2}"
         export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-0}"
         export FERRITE_SLOTS="${FERRITE_SLOTS:-4}"
@@ -56,7 +68,7 @@ case "$PRESET" in
     base-5090|nvfp4-5090)
         TARGET_HW="RTX 5090 32GiB (sm_120a)"
         BUILD_ARCH="${FERRITE_ARCH:-sm_120a}"
-        FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Qwen4-35B-A3B-NVFP4}"
+        FERRITE_MODEL="${FERRITE_MODEL:-$(find_model_dir Qwen4-35B-A3B-NVFP4)}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
         export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-0}"
         export FERRITE_SLOTS="${FERRITE_SLOTS:-2}"
@@ -66,7 +78,7 @@ case "$PRESET" in
     darkfrost-5090|dark-frost-5090)
         TARGET_HW="RTX 5090 32GiB (sm_120a)"
         BUILD_ARCH="${FERRITE_ARCH:-sm_120a}"
-        FERRITE_MODEL="${FERRITE_MODEL:-$HOME/models/Dark-Frost-35B-NVFP4}"
+        FERRITE_MODEL="${FERRITE_MODEL:-$(find_model_dir Dark-Frost-35B-NVFP4)}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
         export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-0}"
         export FERRITE_SLOTS="${FERRITE_SLOTS:-2}"
@@ -75,11 +87,12 @@ case "$PRESET" in
         ;;
     auto)
         if [[ -z "${FERRITE_MODEL:-}" ]]; then
-            if [[ -d "$HOME/models/Dark-Frost-35B-NVFP4" ]]; then
-                FERRITE_MODEL="$HOME/models/Dark-Frost-35B-NVFP4"
+            local_df="$(find_model_dir Dark-Frost-35B-NVFP4)"
+            if [[ -d "$local_df" ]]; then
+                FERRITE_MODEL="$local_df"
                 FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
             else
-                FERRITE_MODEL="$HOME/models/Qwen4-35B-A3B-NVFP4"
+                FERRITE_MODEL="$(find_model_dir Qwen4-35B-A3B-NVFP4)"
                 FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
             fi
         else
@@ -109,7 +122,7 @@ fi
 
 export FERRITE_MODEL
 export FERRITE_MOE_MODE
-export FERRITE_DFLASH_DIR="${FERRITE_DFLASH_DIR:-$HOME/models/Qwen4-35B-A3B-Dflash2}"
+export FERRITE_DFLASH_DIR="${FERRITE_DFLASH_DIR:-$(find_model_dir Qwen4-35B-A3B-Dflash2)}"
 export FERRITE_SPEC="${FERRITE_SPEC:-dflash2}"
 export FERRITE_DF_BLOCK="${FERRITE_DF_BLOCK:-8}"
 export FERRITE_DF_ADAPTIVE="${FERRITE_DF_ADAPTIVE:-1}"

@@ -41,14 +41,23 @@ Every routed MoE weight matrix `W [N, K]` across **all 40 layers** (`gate_proj`,
 
 ---
 
-## 3. Reproduction Commands
+## 3. Pre-Quantized Checkpoint & Reproduction
+
+Pre-quantized checkpoint on Hugging Face: **`sdworld/Qwen4-35B-A3B-H32-SF4D64`** (`https://huggingface.co/sdworld/Qwen4-35B-A3B-H32-SF4D64`)
 
 ```bash
-# 1. Dump 32k diverse calibration activations (~12s on GB10)
+# Quick Download & Serve — DGX Spark GB10 (sm_121a, PLE on GPU, 8x264k slots)
+./scripts/download_models.sh nvfp2
+./scripts/deploy.sh nvfp2-spark
+
+# Quick Download & Serve — RTX 5090 32 GiB (sm_120a, PLE in Host RAM, 4x128k slots, ~26.5 GiB VRAM)
+./scripts/download_models.sh nvfp2 /workspace/models
+./scripts/deploy.sh nvfp2-5090
+
+# Or reproduce quantization locally from Base Qwen4-35B-A3B-NVFP4 (~12 min on GB10):
 FERRITE_LOAD_THREADS=4 FERRITE_SPEC=off FERRITE_MODEL="$HOME/models/Qwen4-35B-A3B-NVFP4" \
   ./target/release/ferrite-qwen4 dump-moe-cal cal_tokens_32k.u32 /tmp/qwen4_cal_dump
 
-# 2. Build Hessians & quantize all 40 layers to H32-SF4D64 (2.625 bpw, ~12 min on GB10)
 docker run --rm --gpus all --memory=88g --memory-swap=88g \
   -v "$HOME/models:/models" -v "/tmp:/tmp:ro" -v "$PWD/scripts:/scripts:ro" \
   lmsysorg/sglang:qwen4 \
@@ -57,15 +66,6 @@ docker run --rm --gpus all --memory=88g --memory-swap=88g \
     --hess /tmp/qwen4_hess \
     --dst /models/Qwen4-35B-A3B-H32-SF4D64 \
     --mode sf64 --damp 0.50
-
-# 3. Serve with ferrite-qwen4 (segregated hardware & format presets)
-./scripts/deploy.sh nvfp2-spark     # DGX Spark GB10 (sm_121a): H32-SF4D64, PLE on GPU, 8x264k slots (~34.2 GiB weights)
-./scripts/deploy.sh nvfp2-5090      # RTX 5090 32 GiB (sm_120a): H32-SF4D64, PLE in Host RAM, 4x128k slots (~26.5 GiB total VRAM)
-# Or switch back cleanly to NVFP4 anytime:
-./scripts/deploy.sh darkfrost       # DGX Spark default: Dark-Frost-35B-NVFP4 (strict FERRITE_MOE_MODE=nvfp4)
-./scripts/deploy.sh base            # DGX Spark: Base Qwen4-35B-A3B-NVFP4     (strict FERRITE_MOE_MODE=nvfp4)
-./scripts/deploy.sh base-5090       # RTX 5090:  Base Qwen4-35B-A3B-NVFP4     (PLE in Host RAM, 2x128k)
-./scripts/deploy.sh darkfrost-5090  # RTX 5090:  Dark-Frost-35B-NVFP4         (PLE in Host RAM, 2x128k)
 ```
 
 ---
