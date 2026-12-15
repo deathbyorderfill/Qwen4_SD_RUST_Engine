@@ -229,6 +229,15 @@ impl Gx {
     }
     pub fn on(&self, bit: usize, m: usize) -> bool { self.mask & bit != 0 && m >= self.min_m }
     /// scratch buffer `idx` of at least `bytes` (grown on demand; the stream is drained before a buffer is replaced)
+    /// opt-pre3: scratch buffer idx (grown with a stream sync; same pool as dense_mix_wb's ss_ia = idx 4)
+    pub fn scratch(&self, idx: usize, bytes: usize, s: &Stream) -> R<u64> { self.buf(idx, bytes, s) }
+    /// opt-pre3: gx_hc_fin_rinv over m rows of ss_ia [m][16][20] (deterministic tile order)
+    pub fn hc_fin(&self, ss_ia: u64, m: usize, rinv_out: u64, inj_out: u64, s: &Stream) -> R<()> {
+        let fin = &self.f["gx_hc_fin_rinv"];
+        let m_ = m as i32 | (1 << 30);
+        unsafe { fin.launch((((m + 31) / 32) as u32, 1, 1), (128, 1, 1), 0, s.s, &mut args![ss_ia, m_, rinv_out, inj_out])?; }
+        Ok(())
+    }
     fn buf(&self, idx: usize, bytes: usize, s: &Stream) -> R<u64> {
         let mut b = self.bufs.borrow_mut();
         if let Some(d) = &b[idx] { if d.bytes >= bytes { return Ok(d.ptr); } }
