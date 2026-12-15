@@ -2419,6 +2419,154 @@ extern "C" __global__ void __launch_bounds__(128) attn_tc_pf_b(const bf16* __res
     }
     if ((tid & 7) == 0) { ml[(pb + srow) * 2] = m_run; ml[(pb + srow) * 2 + 1] = l_run; }
 }
+extern "C" __global__ void __launch_bounds__(128) attn_tc_l2_b(const bf16* __restrict__ q, const bf16* __restrict__ kcache, const bf16* __restrict__ vcache,
+        const int* __restrict__ rpos, const int* __restrict__ rslot, int maxpos, const int* __restrict__ sel, const int* __restrict__ ncomp,
+        float* __restrict__ part, float* __restrict__ ml, int pfd) { PDL_LAUNCH;
+    __shared__ __align__(16) bf16 sK[ATK * KSTR];
+    __shared__ __align__(16) bf16 sV[ATK * KSTR];
+    __shared__ float sS[16][ATK + 1];
+    __shared__ __align__(16) bf16 sP[16][ATK + 8];
+    __shared__ float sA[16];
+    __shared__ int sSel[132];
+    const int split = blockIdx.x, kh = blockIdx.y, r = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
+    const int end = rpos[r] + 1;
+    const int pfx = pfd; pfd &= 255;
+    // opt-fix FERRITE_ATTN_L2PF=D: the K/V lines of the next D tiles of this split are requested into L2 (bulk prefetch, no
+    // registers / SMEM), D tiles ahead of the register prefetch. Without QSA compression (ncomp == null) the first D tiles are
+    // requested before the PDL wait (rpos is host-uploaded meta; L2 is the coherence point, so the new rows' K/V written by
+    // attn_prep are still seen). Same arithmetic as attn_tc_pf_b; rows 8..15 (zero Q rows) of part/ml are not stored.
+    const bf16* kc = kcache + (size_t)rslot[r] * maxpos * 512;
+    const bf16* vc = vcache + (size_t)rslot[r] * maxpos * 512;
+    auto l2_tile = [&](int c0, int k1_, int comp_, const int* sl_) {
+        const int t = threadIdx.x;
+        if (t < 2 * ATK) {
+            const int kk = t >> 1, tt = c0 + kk;
+            if (tt < k1_) {
+                const int key = comp_ > 0 ? (tt < 2048 ? 4 * sl_[tt >> 2] + (tt & 3) : 4 * comp_ + tt - 2048) : tt;
+                const bf16* src = ((t & 1) ? vc : kc) + ((size_t)key * 2 + blockIdx.y) * 256;
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], 512;" :: "l"(src) : "memory");
+            }
+        }
+    };
+    if (!ncomp) {
+        int nsplit0, slen0; attn_split(end, &nsplit0, &slen0);
+        if (blockIdx.x < nsplit0) {
+            const int a0 = blockIdx.x * slen0, a1 = min(end, a0 + slen0);
+            for (int d = 0; d < pfd && a0 + d * ATK < a1; d++) l2_tile(a0 + d * ATK, a1, 0, nullptr);
+        }
+    }
+    PDL_WAIT;
+    const int comp = ncomp ? ncomp[r] : 0;
+    const int n = comp > 0 ? 2048 + end - 4 * comp : end;
+    int nsplit, slen; attn_split(n, &nsplit, &slen);
+    if (split >= nsplit) return;
+    const int k0 = split * slen, k1 = min(n, k0 + slen);
+    // bit 8 of pfd: the split's QSA block indices are staged in SMEM once (no dependent global index load per key)
+    const int sb0 = k0 >> 2;
+    const bool ssel = (pfx & 256) && comp > 0;
+    const int* sl = ssel ? sSel - sb0 : sel + (size_t)r * 512;
+    if (ssel) {
+        const int nb = (min(k1, 2048) - k0 + 3) >> 2;
+        for (int i = threadIdx.x; i < nb; i += 128) sSel[i] = sel[(size_t)r * 512 + sb0 + i];
+        __syncthreads();
+    }
+    // (measured: L2 prefetch of gathered QSA keys after the wait is slower; only the uncompressed path prefetches)
+    if (ncomp) pfd = 0;
+    // Q fragments: rows 0..7 = the 8 Q heads of this KV head, rows 8..15 = 0
+    uint32_t qa[16][4];
+    {
+        const bf16* qb = q + (size_t)r * ATTN_QOUT + (size_t)kh * ATTN_QPKV * 256;
+        const uint32_t* q0 = (const uint32_t*)(qb + (size_t)g * 256);
+#pragma unroll
+        for (int ks = 0; ks < 16; ks++) {
+            qa[ks][0] = q0[ks * 8 + t4]; qa[ks][2] = q0[ks * 8 + 4 + t4];
+            qa[ks][1] = 0u; qa[ks][3] = 0u;
+        }
+    }
+    float o[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; i++) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f; }
+    const int srow = tid >> 3, scol = (tid & 7) * 4;
+    float m_run = -INFINITY, l_run = 0.f;
+    // opt-dec FERRITE_ATTN_PF: the next tile's K/V are loaded into registers while this tile computes (same arithmetic)
+    uint4 rk[8], rv[8];
+    auto ld_tile = [&](int c0) {
+        const int cn = min(ATK, k1 - c0);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int i = tid + 128 * j, kk = i >> 5, pc = i & 31;
+            rk[j] = make_uint4(0, 0, 0, 0); rv[j] = rk[j];
+            if (kk < cn) {
+                const int tt = c0 + kk;
+                const int key = comp > 0 ? (tt < 2048 ? 4 * sl[tt >> 2] + (tt & 3) : 4 * comp + tt - 2048) : tt;
+                const size_t off = ((size_t)key * 2 + kh) * 256 + pc * 8;
+                rk[j] = __ldcg((const uint4*)(kc + off)); rv[j] = __ldcg((const uint4*)(vc + off));
+            }
+        }
+    };
+    if (k0 < k1) ld_tile(k0);
+    for (int c0 = k0; c0 < k1; c0 += ATK) {
+        const int cn = min(ATK, k1 - c0);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int i = tid + 128 * j, kk = i >> 5, pc = i & 31;
+            *(uint4*)(sK + kk * KSTR + pc * 8) = rk[j]; *(uint4*)(sV + kk * KSTR + pc * 8) = rv[j];
+        }
+        __syncthreads();
+        if (c0 + ATK < k1) ld_tile(c0 + ATK);
+        if (pfd > 0 && c0 + pfd * ATK < k1) l2_tile(c0 + pfd * ATK, k1, comp, sl);
+        {
+            float c[4] = {0.f, 0.f, 0.f, 0.f};
+            const uint32_t* kr = (const uint32_t*)(sK + (warp * 8 + g) * KSTR);
+#pragma unroll
+            for (int ks = 0; ks < 16; ks++) mma_bf16(c, qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], kr[ks * 8 + t4], kr[ks * 8 + 4 + t4]);
+            const int col = warp * 8 + 2 * t4;
+            sS[g][col] = c[0]; sS[g][col + 1] = c[1]; sS[g + 8][col] = c[2]; sS[g + 8][col + 1] = c[3];
+        }
+        __syncthreads();
+        {
+            float sv[4], mc = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; j++) { sv[j] = scol + j < cn ? sS[srow][scol + j] * 0.0625f : -INFINITY; mc = fmaxf(mc, sv[j]); }
+            mc = fmaxf(mc, __shfl_xor_sync(0xffffffffu, mc, 1)); mc = fmaxf(mc, __shfl_xor_sync(0xffffffffu, mc, 2)); mc = fmaxf(mc, __shfl_xor_sync(0xffffffffu, mc, 4));
+            const float mn = fmaxf(m_run, mc), alpha = expf(m_run - mn);
+            float ps = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) { const float p = expf(sv[j] - mn); ps += p; sP[srow][scol + j] = __float2bfloat16_rn(p); }
+            ps += __shfl_xor_sync(0xffffffffu, ps, 1); ps += __shfl_xor_sync(0xffffffffu, ps, 2); ps += __shfl_xor_sync(0xffffffffu, ps, 4);
+            l_run = l_run * alpha + ps; m_run = mn;
+            if ((tid & 7) == 0) sA[srow] = alpha;
+        }
+        __syncthreads();
+        {
+            const float a0 = sA[g], a1 = sA[g + 8];
+#pragma unroll
+            for (int i = 0; i < 8; i++) { o[i][0] *= a0; o[i][1] *= a0; o[i][2] *= a1; o[i][3] *= a1; }
+#pragma unroll
+            for (int ks = 0; ks < ATK / 16; ks++) {
+                const uint32_t pa0 = *(const uint32_t*)&sP[g][ks * 16 + 2 * t4], pa1 = *(const uint32_t*)&sP[g + 8][ks * 16 + 2 * t4];
+                const uint32_t pa2 = *(const uint32_t*)&sP[g][ks * 16 + 8 + 2 * t4], pa3 = *(const uint32_t*)&sP[g + 8][ks * 16 + 8 + 2 * t4];
+                const unsigned short* v0 = (const unsigned short*)(sV + (ks * 16 + 2 * t4) * KSTR);
+#pragma unroll
+                for (int nt = 0; nt < 8; nt++) {
+                    const int d = warp * 64 + nt * 8 + g;
+                    const uint32_t b0 = (uint32_t)v0[d] | ((uint32_t)v0[KSTR + d] << 16);
+                    const uint32_t b1 = (uint32_t)v0[8 * KSTR + d] | ((uint32_t)v0[9 * KSTR + d] << 16);
+                    mma_bf16(o[nt], pa0, pa1, pa2, pa3, b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const size_t pb = (((size_t)r * 2 + kh) * 16 + split) * 16;
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) {
+        const int d = warp * 64 + nt * 8 + 2 * t4;
+        *(float2*)(part + (pb + g) * 256 + d) = make_float2(o[nt][0], o[nt][1]);
+    }
+    if ((tid & 7) == 0 && srow < 8) { ml[(pb + srow) * 2] = m_run; ml[(pb + srow) * 2 + 1] = l_run; }
+}
 // Pipelined single-split prefill GQA attention (M >= 32):
 // - cp.async overlaps sV load with QK MMA+softmax & next sK load with PV MMA!
 // - XOR-swizzled 16KB sK + 16KB sV -> ZERO bank conflicts, ldmatrix.x2 / ldmatrix.x2.trans!
@@ -4136,13 +4284,22 @@ static __device__ __forceinline__ void wy_recur_body(const int by,
         const bf16* __restrict__ wy_W, const bf16* __restrict__ wy_U, const bf16* __restrict__ wy_A,
         const bf16* __restrict__ wy_Kdec, const bf16* __restrict__ wy_Qs, const float* __restrict__ wy_gs,
         const int* __restrict__ chunks, const int* __restrict__ seg_ch,
-        ST* __restrict__ state, float* __restrict__ dbuf, bf16* __restrict__ ybuf, int verify) {
+        ST* __restrict__ state, float* __restrict__ dbuf, bf16* __restrict__ ybuf, int verify,
+        float* __restrict__ carry = nullptr, int cbase = 0, int rnd = 0, int last = 1) {
     const int hv = blockIdx.x;
     const int half = by & 1, si = by >> 1;
     const int v0 = half * 64;
     const int cb = seg_ch[3 * si], ce = seg_ch[3 * si + 1], slot = seg_ch[3 * si + 2];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     constexpr int S128 = 136, S64 = 72;
+    // Wave-invariant FP16 state rounding (single-segment prefill waves, FP16 state only; rnd = 0 or carry = null: old behaviour).
+    // The FP16 state is rounded every rnd chunks counted from the pass start (cbase = this wave's first chunk) and at the end of
+    // the pass, independent of the wave size: a wave that starts/ends between two rounding points carries the FP32 state
+    // through `carry` (one slot, [hv][128][128] fp32) instead of the FP16 state buffer.
+    const bool rmode = sizeof(ST) == 2 && carry != nullptr && rnd > 0 && !verify;
+    const bool from_carry = rmode && cbase % rnd != 0;
+    const bool to_carry = rmode && !last && (cbase + ce) % rnd != 0;
+    float* Cg = rmode ? carry + (size_t)hv * 128 * 128 + v0 : nullptr;
     extern __shared__ uint8_t raw_sm[];
     // SbT[64][136] (17408B) + Xb[18432B] + DbT[64][72] (9216B) = 45056 B (44 KB!)
     bf16* SbT = reinterpret_cast<bf16*>(raw_sm);
@@ -4158,10 +4315,17 @@ static __device__ __forceinline__ void wy_recur_body(const int by,
 #pragma unroll
         for (int nt = 0; nt < 8; nt++) {
             const int c0 = nt * 8;
+            if (from_carry) {
+                Sr[rt][nt][0] = Cg[(sr0 + g) * 128 + c0 + 2 * t4];
+                Sr[rt][nt][1] = Cg[(sr0 + g) * 128 + c0 + 2 * t4 + 1];
+                Sr[rt][nt][2] = Cg[(sr0 + g + 8) * 128 + c0 + 2 * t4];
+                Sr[rt][nt][3] = Cg[(sr0 + g + 8) * 128 + c0 + 2 * t4 + 1];
+            } else {
             Sr[rt][nt][0] = st_ld(Sg + (sr0 + g) * 128 + c0 + 2 * t4);
             Sr[rt][nt][1] = st_ld(Sg + (sr0 + g) * 128 + c0 + 2 * t4 + 1);
             Sr[rt][nt][2] = st_ld(Sg + (sr0 + g + 8) * 128 + c0 + 2 * t4);
             Sr[rt][nt][3] = st_ld(Sg + (sr0 + g + 8) * 128 + c0 + 2 * t4 + 1);
+            }
         }
     }
 
@@ -4169,6 +4333,15 @@ static __device__ __forceinline__ void wy_recur_body(const int by,
     for (int ci = cb; ci < ce; ci++) {
         const int r0 = chunks[4 * ci], cn = chunks[4 * ci + 1];
         const size_t ch_idx = (size_t)ci * GDN_NV + hv;
+        if (rmode && ci > cb && (cbase + ci) % rnd == 0) {
+            // a rounding point inside this wave: same value as an FP16 store + reload at a wave boundary
+#pragma unroll
+            for (int rt = 0; rt < 2; rt++)
+#pragma unroll
+                for (int nt = 0; nt < 8; nt++)
+#pragma unroll
+                    for (int q = 0; q < 4; q++) Sr[rt][nt][q] = __half2float(__float2half_rn(Sr[rt][nt][q]));
+        }
         // 1. Write transposed SbT[col][k] from registers Sr + load W[64][128] into Xb[64][S128]
 #pragma unroll
         for (int rt = 0; rt < 2; rt++) {
@@ -4302,7 +4475,20 @@ static __device__ __forceinline__ void wy_recur_body(const int by,
         }
         __syncthreads();
     }
-    if (!verify) {
+    if (to_carry) {
+#pragma unroll
+        for (int rt = 0; rt < 2; rt++) {
+            const int sr0 = (warp * 2 + rt) * 16;
+#pragma unroll
+            for (int nt = 0; nt < 8; nt++) {
+                const int c0 = nt * 8;
+                Cg[(sr0 + g) * 128 + c0 + 2 * t4]         = Sr[rt][nt][0];
+                Cg[(sr0 + g) * 128 + c0 + 2 * t4 + 1]     = Sr[rt][nt][1];
+                Cg[(sr0 + g + 8) * 128 + c0 + 2 * t4]     = Sr[rt][nt][2];
+                Cg[(sr0 + g + 8) * 128 + c0 + 2 * t4 + 1] = Sr[rt][nt][3];
+            }
+        }
+    } else if (!verify) {
 #pragma unroll
         for (int rt = 0; rt < 2; rt++) {
             const int sr0 = (warp * 2 + rt) * 16;
@@ -4335,8 +4521,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_recur_f_h16(
         const bf16* __restrict__ wy_W, const bf16* __restrict__ wy_U, const bf16* __restrict__ wy_A,
         const bf16* __restrict__ wy_Kdec, const bf16* __restrict__ wy_Qs, const float* __restrict__ wy_gs,
         const int* __restrict__ chunks, const int* __restrict__ seg_ch,
-        __half* __restrict__ state, float* __restrict__ dbuf, bf16* __restrict__ ybuf, int verify) { PDL_ENTRY
-    wy_recur_body<__half>(blockIdx.y, wy_W, wy_U, wy_A, wy_Kdec, wy_Qs, wy_gs, chunks, seg_ch, state, dbuf, ybuf, verify);
+        __half* __restrict__ state, float* __restrict__ dbuf, bf16* __restrict__ ybuf, int verify,
+        float* __restrict__ carry, int cbase, int rnd, int last) { PDL_ENTRY
+    wy_recur_body<__half>(blockIdx.y, wy_W, wy_U, wy_A, wy_Kdec, wy_Qs, wy_gs, chunks, seg_ch, state, dbuf, ybuf, verify, carry, cbase, rnd, last);
 }
 // FERRITE_GDN_FAST & 128: one launch = recurrence of wave w (blockIdx.y < nry, buffer set R) + prep of wave w+1 (buffer set P).
 // Prep never reads the state, so the two overlap instead of the 64 recurrence blocks running alone. grid (32, nry + chunks of w+1) x 128
@@ -4358,8 +4545,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_combo_f_h16(
         const bf16* __restrict__ rW, const bf16* __restrict__ rU, const bf16* __restrict__ rA,
         const bf16* __restrict__ rKdec, const bf16* __restrict__ rQs, const float* __restrict__ rgs,
         const int* __restrict__ chunksR, const int* __restrict__ seg_ch,
-        __half* __restrict__ state, float* __restrict__ dbuf, bf16* __restrict__ ybuf, int verify, int nry) { PDL_ENTRY
-    if ((int)blockIdx.y < nry) wy_recur_body<__half>(blockIdx.y, rW, rU, rA, rKdec, rQs, rgs, chunksR, seg_ch, state, dbuf, ybuf, verify);
+        __half* __restrict__ state, float* __restrict__ dbuf, bf16* __restrict__ ybuf, int verify, int nry,
+        float* __restrict__ carry, int cbase, int rnd, int last) { PDL_ENTRY
+    if ((int)blockIdx.y < nry) wy_recur_body<__half>(blockIdx.y, rW, rU, rA, rKdec, rQs, rgs, chunksR, seg_ch, state, dbuf, ybuf, verify, carry, cbase, rnd, last);
     else wy_prep_body(blockIdx.y - nry, act, qbuf, kbuf, gbuf, bbuf, chunksP, pW, pU, pA, pKdec, pQs, pgs);
 }
 

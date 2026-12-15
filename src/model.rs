@@ -98,6 +98,8 @@ struct Hc {
     mx: Option<(DBuf, DBuf, DBuf, DBuf)>,
     /// Optional permuted BF16 up weight for fused upmix (row 4d+s)
     up_perm_bf: Option<DBuf>,
+    /// opt-pre3 FERRITE_HCF: fragment-permuted MXFP8 (down_f, down_sf, up_f, up_sf) for the row-tile HC kernels (kernels/hcf.cu)
+    fr: Option<(DBuf, DBuf, DBuf, DBuf)>,
 }
 enum Mix {
     Gdn { qkv: Lin, z: Lin, b: u64, a: u64, conv: u64, a_log: u64, dt_bias: u64, norm: u64, out: Lin },
@@ -206,13 +208,15 @@ struct Kb {
     gdn_conv: Func, gdn_conv_pf: Func, gdn_conv_par: Func, gdn_head: Func, gdn_ba_mma: Func, conv_commit: Func, gdn_commit: Func,
     gpre: Func, gscan: Func, gscan_w32: Func, gscan_k4: Func, gscan_lazy_k4: Func, gpost: Func, gcommit2: Func, ccommit2: Func, gcommit_all: Func, ccommit_all: Func,
     gwy_prep: Func, gwy_recur: Func, gwy_prep_f: Func, gwy_recur_f: Func, gpre_gb_f: Func, gdn_conv_par_f: Func, gwy_combo_f: Func,
-    attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_direct: Func, attn_tc_direct_x2: Func, attn_tc_direct_abl: Func, attn_tc_fa8: Func, attn_tc_fa8_seg: Func, attn_tc_qsa_union16: Func, attn_tc_qsa_union8: Func, attn_tc_qsa_union8p: Func, attn_tc_qsa_union4: Func, attn_comb: Func,
+    attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_l2: Func, attn_tc_direct: Func, attn_tc_direct_x2: Func, attn_tc_direct_abl: Func, attn_tc_fa8: Func, attn_tc_fa8_seg: Func, attn_tc_qsa_union16: Func, attn_tc_qsa_union8: Func, attn_tc_qsa_union8p: Func, attn_tc_qsa_union4: Func, attn_comb: Func,
     qprep: Func, qpool: Func, qsel: Func, qscore_tc: Func, qscore_tc_x: Func, qscore_tc_xu: Func, qscore_tc_xr: Func, qscore_graph: Func, qtopk: Func, qtopk256: Func,
     ple_apply_tree: Func, ple_commit_tree: Func, gdn_conv_tree: Func, gdn_treewy: Func, gdn_commit_tree_all: Func, gdn_conv_commit_tree_all: Func,
     attn_prep_tree: Func, attn_tc_tree: Func, attn_kv_compact_tree: Func, qsa_prep_tree: Func,
     topk: Func, topk_h16: Func, topk_h32: Func, sgate_dot: Func, router_gate_mma: Func, swiglu: Func, swiglu_h16: Func, swiglu_h32: Func, shared_swiglu: Func, ple: Func, ple_commit: Func, pleg: Func,
     gather: Func, argmax: Func, argmax_bf16: Func, skred: Func, tk64_p1: Func, tk64_p2: Func, tk_hist: Func, tk_collect: Func, tk_hist_bf16: Func, tk_collect_bf16: Func, tk_rank: Func, h2_rescore: Func,
     rms: Func, addst: Func, gsd: Func, btab: Func, amaxp: Func, lerp: Func,
+    /// opt-pre3 FERRITE_HCF row-tile HC kernels: [down_w2, down_w1], [up_s2, up_s4, up_s8]
+    hcf_dn: Vec<Func>, hcf_up: Vec<Func>, hcf_epi: Func, hcf_gpp: Func,
 }
 struct LayerSlots {
     conv: Option<DBuf>, st: Option<DBuf>,
@@ -234,7 +238,7 @@ pub struct Bb {
     attn_ents: DBuf, n_attn: usize, tree_meta: DBuf,
     tk_tmp_i: DBuf, tk_tmp_v: DBuf, tk_out_i: DBuf, tk_out_v: DBuf, tkp: DBuf, tk_hist: DBuf, tk_cnt: DBuf, tk_cv: DBuf, tk_ci: DBuf,
     h2_w: DBuf, h2_s: DBuf, h2_y: DBuf,
-    wy_w: DBuf, wy_u: DBuf, wy_a: DBuf, wy_kdec: DBuf, wy_qs: DBuf, wy_gs: DBuf, wy_meta: DBuf, wy_max_ch: usize,
+    wy_w: DBuf, wy_u: DBuf, wy_a: DBuf, wy_kdec: DBuf, wy_qs: DBuf, wy_gs: DBuf, wy_meta: DBuf, wy_max_ch: usize, wy_carry: DBuf,
 }
 pub struct Batch {
     _m: Module,
@@ -421,6 +425,7 @@ impl Model {
             up: p(&format!("{pre}.input_mix_weight_up.weight")),
             mx: None,
             up_perm_bf: None,
+            fr: None,
         };
         let mut layers = Vec::with_capacity(nl);
         let mut lm20_bufs: Vec<DBuf> = Vec::new();
@@ -620,6 +625,8 @@ impl Model {
             let pm = Module::load(cuda::cubin("tcg"))?;
             let pf = if hc_perm { Some(pm.func("permute_hc_rows")?) } else { None };
             let q8f = if hc_mx8 { Some(pm.func("q8_quant")?) } else { None };
+            let hcf_mod = if hcf() != 0 && hc_perm { Some(Module::load(cuda::cubin("hcf"))?) } else { None };
+            let hcf_perm = match &hcf_mod { Some(m) => Some(m.func("hcf_perm")?), None => None };
             let mut tmp_drop: Vec<DBuf> = Vec::new();
             let mut q = |h: &mut Hc| -> R<()> {
                 if hc_mx8 {
@@ -639,6 +646,18 @@ impl Model {
                         }
                         tmp_drop.push(uc); tmp_drop.push(us);
                         uc = uc2; us = us2;
+                    }
+                    if let Some(pp) = &hcf_perm {
+                        // opt-pre3: fragment-permuted copies for the row-tile kernels (same bytes, mma lane order)
+                        let (df, dsf) = (DBuf::new(HC_R * SD)?, DBuf::new((HC_R / 16) * (SD / 128) * 128)?);
+                        let (uf, usf) = (DBuf::new(SD * HC_R)?, DBuf::new((SD / 16) * (HC_R / 128) * 128)?);
+                        let (n1, k1, n2, k2) = (HC_R as i32, SD as i32, SD as i32, HC_R as i32);
+                        let (a1, b1, c1, d1, a2, b2, c2, d2) = (dc.ptr, ds.ptr, df.ptr, dsf.ptr, uc.ptr, us.ptr, uf.ptr, usf.ptr);
+                        unsafe {
+                            pp.launch(((HC_R / 16) as u32, (SD / 32) as u32, 1), (32, 1, 1), 0, s.s, &mut args![a1, b1, n1, k1, c1, d1])?;
+                            pp.launch(((SD / 16) as u32, (HC_R / 32) as u32, 1), (32, 1, 1), 0, s.s, &mut args![a2, b2, n2, k2, c2, d2])?;
+                        }
+                        h.fr = Some((df, dsf, uf, usf));
                     }
                     h.mx = Some((dc, ds, uc, us));
                 } else if let Some(pf) = &pf {
@@ -731,7 +750,7 @@ impl Model {
             gwy_recur_f: f(if gdn_fp16 { "gdn_wy_recur_f_h16" } else { "gdn_wy_recur_f" })?,
             gpre_gb_f: f("gdn_pre_gb_f")?, gdn_conv_par_f: f("gdn_conv_par_f")?,
             gwy_combo_f: f(if gdn_fp16 { "gdn_wy_combo_f_h16" } else { "gdn_wy_combo_f" })?,
-            attn_prep: f("attn_prep_b")?, attn: f("attn_b")?, attn_tc: f(if env_bool("FERRITE_ATTN_PF", false) { "attn_tc_pf_b" } else { "attn_tc_b" })?, attn_tc_direct: f("attn_tc_direct_b")?, attn_tc_direct_x2: f("attn_tc_direct_x2")?, attn_tc_direct_abl: f("attn_tc_direct_abl")?, attn_tc_fa8: f("attn_tc_fa8")?, attn_tc_fa8_seg: f("attn_tc_fa8_seg")?, attn_tc_qsa_union16: f("attn_tc_qsa_union16")?, attn_tc_qsa_union8: f("attn_tc_qsa_union8")?, attn_tc_qsa_union8p: f("attn_tc_qsa_union8p")?, attn_tc_qsa_union4: f("attn_tc_qsa_union4")?, attn_comb: f("attn_tc_combine_b")?,
+            attn_prep: f("attn_prep_b")?, attn: f("attn_b")?, attn_tc: f(if env_bool("FERRITE_ATTN_PF", false) { "attn_tc_pf_b" } else { "attn_tc_b" })?, attn_tc_l2: f("attn_tc_l2_b")?, attn_tc_direct: f("attn_tc_direct_b")?, attn_tc_direct_x2: f("attn_tc_direct_x2")?, attn_tc_direct_abl: f("attn_tc_direct_abl")?, attn_tc_fa8: f("attn_tc_fa8")?, attn_tc_fa8_seg: f("attn_tc_fa8_seg")?, attn_tc_qsa_union16: f("attn_tc_qsa_union16")?, attn_tc_qsa_union8: f("attn_tc_qsa_union8")?, attn_tc_qsa_union8p: f("attn_tc_qsa_union8p")?, attn_tc_qsa_union4: f("attn_tc_qsa_union4")?, attn_comb: f("attn_tc_combine_b")?,
             qprep: f("qsa_prep_b")?, qpool: f("qsa_pool_b")?, qsel: f("qsa_select_b")?, qscore_tc: f("qsa_score_tc_b")?, qscore_tc_x: f("qsa_score_tc_x")?, qscore_tc_xu: f("qsa_score_tc_xu")?, qscore_tc_xr: f("qsa_score_tc_xr")?, qscore_graph: f("qsa_score_graph_b")?, qtopk: f("qsa_topk512_b")?, qtopk256: f("qsa_topk512_256_b")?,
             ple_apply_tree: f("ple_apply_tree_b")?, ple_commit_tree: f("ple_commit_tree_b")?, gdn_conv_tree: f("gdn_conv_tree_b")?,
             gdn_treewy: f(if gdn_fp16 { "gdn_treewy_h16_b" } else { "gdn_treewy_b" })?,
@@ -741,6 +760,10 @@ impl Model {
             gather: f("gather_rows")?, argmax: f("argmax_b")?, argmax_bf16: f("argmax_b_bf16")?, skred: f("splitk_reduce")?,
             tk64_p1: f("target_topk64_p1")?, tk64_p2: f("target_topk64_p2")?, tk_hist: f("target_tk_hist")?, tk_collect: f("target_tk_collect")?, tk_hist_bf16: f("target_tk_hist_bf16")?, tk_collect_bf16: f("target_tk_collect_bf16")?, tk_rank: f("target_tk_rank")?, h2_rescore: f("h2_rescore_mx8_b")?,
             rms: f("rmsnorm_rows")?, addst: f("mtp_add_streams")?, gsd: f("gather_sd")?, btab: f("bf16_tab_gemv")?, amaxp: f("argmax_p")?, lerp: f("loop_lerp_b")?,
+            hcf_dn: { let hm = Module::load(cuda::cubin("hcf"))?; vec![hm.func("hcf_down_w2")?, hm.func("hcf_down_w1")?, hm.func("hcf_down_t16")?, hm.func("hcf_down_ws")?] },
+            hcf_epi: Module::load(cuda::cubin("hcf"))?.func("hcf_mixwb_epi")?,
+            hcf_gpp: Module::load(cuda::cubin("hcf"))?.func("hcf_gpost_pack")?,
+            hcf_up: { let hm = Module::load(cuda::cubin("hcf"))?; vec![hm.func("hcf_up_s2")?, hm.func("hcf_up_s4")?, hm.func("hcf_up_s8")?, hm.func("hcf_up_wst")?] },
         };
         if maxpos % 4 != 0 { return Err("maxpos must be a multiple of 4".into()); }
         let z = |n: usize| -> R<DBuf> { let b = DBuf::new(n)?; b.zero()?; Ok(b) };
@@ -833,6 +856,7 @@ impl Model {
             wy_gs: z(wy_max_ch * GDN_NV * 4)?,
             wy_meta: z((wy_max_ch * 7 + nslot * 3 + 32) * 4)?,
             wy_max_ch,
+            wy_carry: z(GDN_NV * 128 * 128 * 4)?,
         };
         if env_bool("FERRITE_L2_PIN", false) {
             let max_l2 = self._d.attr(cuda::attr::MAX_PERSISTING_L2).max(0) as usize;
@@ -1255,12 +1279,56 @@ impl Model {
             Ok(next_inj_w != 0)
         }
     }
+    /// opt-pre3: HC down + act + up/mix for one strip with the row-tile kernels where FERRITE_HCF enables them
+    #[allow(clippy::too_many_arguments)]
+    fn hc_tail_strip(&self, hc: &Hc, h_p: u64, rv_p: u64, dn_p: u64, a256_p: u64, mix_p: u64, ms: usize, rs: &Stream, ovl: bool, pre: &str) -> R<()> {
+        let bt = self.bat.as_ref().unwrap();
+        let (tc, x) = (bt.tc.as_ref().unwrap(), hc.mx.as_ref().unwrap());
+        let nw = hc.norm;
+        let xs_p = a256_p + (ms * HC_R) as u64;
+        let fr = hc.fr.as_ref();
+        let sd = if pre == "m" { "m_down" } else { "s_down" };
+        let mi = ms as i32;
+        if let (Some(f), true) = (fr, hcf() & 1 != 0) {
+            let dw = hcf_dw();
+            // DW 2: 8 warps x 2 fragments (CTA = all 256 rows), 1: 8 x 1 (two CTAs per token tile), 16: 16 warps x 1 (512 threads)
+            // 3: warp-specialised (8 mma + 4 quantiser warps, 384 threads)
+            let (ki, tn, nth) = match dw { 1 => (1, 128, 256), 16 => (2, 256, 512), 3 => (3, 256, 384), _ => (0, 256, 256) };
+            let k = &bt.k.hcf_dn[ki];
+            let smem = (32 * tn * 4).max(2 * (32 * 144 + 128) + 512) as u32;
+            let (wf, sf, nul, ldd) = (f.0.ptr, f.1.ptr, 0u64, HC_DN as i32);
+            launch2(k, (((ms + 31) / 32) as u32, (256 / tn) as u32), nth, smem, rs, &mut args![wf, sf, h_p, rv_p, nw, mi, nul, ldd, a256_p, xs_p])?;
+            if !ovl { self.smark(sd)?; }
+        } else {
+            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, rs)?;
+            if !ovl { self.smark(sd)?; }
+            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, rs, &mut args![dn_p, a256_p, xs_p])?;
+            if !ovl { self.smark(if pre == "m" { "m_act" } else { "s_act" })?; }
+        }
+        if let (Some(f), true) = (fr, hcf() & 2 != 0) {
+            let us = hcf_us();
+            let (wf, sf) = (f.2.ptr, f.3.ptr);
+            if us == 0 {
+                let smem = (2 * (32 * 272 + 256 + 8192 + 512) + 2048 + 256) as u32; // = HU_SMEM
+                let g = env_usize("FERRITE_HCF_UG", 96).clamp(1, 1024) as u32;
+                launch(&bt.k.hcf_up[3], g, 256, smem, rs, &mut args![wf, sf, a256_p, xs_p, mi, h_p, rv_p, nw, mix_p])?;
+            } else {
+            let k = &bt.k.hcf_up[match us { 2 => 0, 8 => 2, _ => 1 }];
+            let smem = (32 * 272 + 256 + 512) as u32;
+            launch2(k, (((ms + 31) / 32) as u32, us as u32), 256, smem, rs, &mut args![wf, sf, a256_p, xs_p, mi, h_p, rv_p, nw, mix_p])?;
+            }
+        } else {
+            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, rs)?;
+        }
+        if !ovl { self.smark(if pre == "m" { "m_up" } else { "s_up" })?; }
+        Ok(())
+    }
     /// L2-Resident HC Strip Execution (2026-12-12): runs wb -> hcr_down -> hc_act -> upmix_h in 1024-row strips (16 MiB of h!)
     /// so h stays 100% resident in GB10's 24 MiB L2 cache instead of streaming 64 MiB x 3 to/from DRAM!
     #[allow(clippy::too_many_arguments)]
     fn wb_hc_read_stripped(&self, is_moe: bool, moe_acc: i32, prev_inj: u64, hc: &Hc, next_inj_out: u64, m: usize, strip: usize) -> R<()> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
-        let (tc, x) = (bt.tc.as_ref().unwrap(), hc.mx.as_ref().unwrap());
+        let tc = bt.tc.as_ref().unwrap();
         let sbp_base: u64 = if is_moe && moe_acc == 0 { tc.dn_bf } else { 0 };
         let ns: i32 = if !is_moe { 0 } else if moe_acc < 0 { moe_acc } else { MOE_NSLOTS as i32 };
         let (nw, inj_w) = (hc.norm, hc.inject);
@@ -1288,37 +1356,44 @@ impl Model {
                 launch(&bt.k.hc_wb_rinv_v4, ms as u32, 256, 0, &self.s, &mut args![h_p, br_p, nul, nul, z0, pinj_p, nul, nul, nw, rv_p, inj_w, ninj_p])?;
             }
             let rs = if ovl { self.ovl_ev[si].record(&self.s)?; self.ovl_ev[si].wait_on(&self.s2)?; &self.s2 } else { self.smark("s_wb")?; &self.s };
-            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, rs)?;
-            if !ovl { self.smark("s_down")?; }
-            let xs_p = a256_p + (ms * HC_R) as u64;
-            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, rs, &mut args![dn_p, a256_p, xs_p])?;
-            if !ovl { self.smark("s_act")?; }
-            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, rs)?;
-            if !ovl { self.smark("s_up")?; }
+            self.hc_tail_strip(hc, h_p, rv_p, dn_p, a256_p, mix_p, ms, rs, ovl, "s")?;
         }
         if ovl { let e = &self.ovl_ev[16]; e.record(&self.s2)?; e.wait_on(&self.s)?; }
         Ok(())
     }
     /// Fused mix_out + HC writeback + L2-resident HC read (eliminates branch DRAM round-trip + 40 wb_branch launches!)
     #[allow(clippy::too_many_arguments)]
-    fn mix_wb_hc_read_stripped(&self, mo: &Lin, x_ptr: u64, k_dim: usize, prev_inj: u64, hc: &Hc, next_inj_out: u64, m: usize, strip: usize) -> R<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn mix_wb_hc_read_stripped(&self, mo: &Lin, x_ptr: u64, k_dim: usize, prev_inj: u64, hc: &Hc, next_inj_out: u64, m: usize, strip: usize, prepacked: Option<(u64, u64)>) -> R<()> {
         let bt = self.bat.as_ref().unwrap(); let b = &bt.b;
-        let (tc, x) = (bt.tc.as_ref().unwrap(), hc.mx.as_ref().unwrap());
+        let tc = bt.tc.as_ref().unwrap();
         let (nw, inj_w) = (hc.norm, hc.inject);
         let fl = if mo.fmt == crate::tc::FP4 { 1 } else { 3 };
-        let (xq_all, xs_all) = if fl == 1 {
+        let (xq_all, xs_all) = if let (Some(pp), true) = (prepacked, fl == 3) {
+            pp
+        } else if fl == 1 {
             tc.gx.pack_nv4(x_ptr, k_dim, k_dim, m, 6, &self.s)?
         } else {
             tc.gx.pack_mx8(x_ptr, k_dim, k_dim, m, 0, &self.s)?
         };
         self.smark("m_pack")?;
         let fused_strip = env_bool("FERRITE_MIX_WB_STRIP", false);
-        if !fused_strip {
+        // opt-pre3 FERRITE_HCF bit 4: plain GEMM -> bf16 branch, then gemmwb's own epilogue per strip (bit-identical)
+        let split = hcf() & 4 != 0 && fl == 3 && !fused_strip;
+        let mut ss_split = 0u64;
+        let split_strip_gemm = split && hcf() & 8 != 0;
+        if split && !split_strip_gemm {
+            tc.gx.dense(fl, &[(mo.w, mo.sc, mo.ws2, D, b.branch.ptr, D | crate::tc::BF16_OUT)], xq_all, xs_all, k_dim, m, &self.s)?;
+            self.smark("m_gemm")?;
+        }
+        if split {
+            ss_split = tc.gx.scratch(4, m * 20 * 4 * 16, &self.s)?;
+        } else if !fused_strip {
             tc.gx.dense_mix_wb(fl, mo.w, mo.sc, mo.ws2, xq_all, xs_all, k_dim, m, b.h.ptr, prev_inj, nw, inj_w, b.rinv.ptr, next_inj_out, &self.s)?;
             self.smark("m_gemmwb")?;
         }
         let strip = if strip == 0 { m } else { strip };
-        let ovl = fused_strip && hc_ovl() & 2 != 0 && m > strip && (m + strip - 1) / strip < self.ovl_ev.len();
+        let ovl = (fused_strip || split) && hc_ovl() & 2 != 0 && m > strip && (m + strip - 1) / strip < self.ovl_ev.len();
         let (x_rb, xs_rb) = if fl == 1 { (k_dim / 2, k_dim / 16) } else { (k_dim, k_dim / 32) };
         for (si, r0) in (0..m).step_by(strip).enumerate() {
             let ms = (m - r0).min(strip);
@@ -1335,14 +1410,20 @@ impl Model {
                 tc.gx.dense_mix_wb(fl, mo.w, mo.sc, mo.ws2, xq_p, xs_p, k_dim, ms, h_p, pinj_p, nw, inj_w, rv_p, ninj_p, &self.s)?;
                 if !ovl { self.smark("m_gemmwb")?; }
             }
+            if split_strip_gemm {
+                // bit 8: the GEMM per strip too, so its bf16 branch strip is still in L2 for the epilogue (rows independent)
+                let (xq_p, xs_p) = (xq_all + (r0 * x_rb) as u64, xs_all + (r0 * xs_rb) as u64);
+                tc.gx.dense(fl, &[(mo.w, mo.sc, mo.ws2, D, b.branch.ptr + (r0 * D * 2) as u64, D | crate::tc::BF16_OUT)], xq_p, xs_p, k_dim, ms, &self.s)?;
+                self.smark("m_gemm")?;
+            }
+            if split {
+                let (br_p, pinj_p, ninj_p, ss_p, mi) = (b.branch.ptr + (r0 * D * 2) as u64, prev_inj + (r0 * 16) as u64, next_inj_out + (r0 * 16) as u64, ss_split + (r0 * 16 * 20 * 4) as u64, ms as i32);
+                launch2(&bt.k.hcf_epi, (((ms + 7) / 8) as u32, 16), 256, 0, &self.s, &mut args![br_p, mi, h_p, pinj_p, nw, inj_w, ss_p])?;
+                tc.gx.hc_fin(ss_p, ms, rv_p, ninj_p, &self.s)?;
+                self.smark("m_epi")?;
+            }
             let rs = if ovl { self.ovl_ev[si].record(&self.s)?; self.ovl_ev[si].wait_on(&self.s2)?; &self.s2 } else { &self.s };
-            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, rs)?;
-            if !ovl { self.smark("m_down")?; }
-            let xs_p = a256_p + (ms * HC_R) as u64;
-            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, rs, &mut args![dn_p, a256_p, xs_p])?;
-            if !ovl { self.smark("m_act")?; }
-            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, rs)?;
-            if !ovl { self.smark("m_up")?; }
+            self.hc_tail_strip(hc, h_p, rv_p, dn_p, a256_p, mix_p, ms, rs, ovl, "m")?;
         }
         if ovl { let e = &self.ovl_ev[16]; e.record(&self.s2)?; e.wait_on(&self.s)?; }
         Ok(())
@@ -1378,7 +1459,16 @@ impl Model {
                 launch2(&kb.attn_tc_direct, (2, mm), 128, 0, s, &mut args![qo, kcp, vcp, qg, pp, ps, maxpos, selp, ncp, gt])?;
             } else {
                 let (pa, ml) = (bt.b.apart.ptr, bt.b.aml.ptr);
-                unsafe { kb.attn_tc.launch((16, 2, mm), (128, 1, 1), 0, s.s, &mut args![qo, kcp, vcp, pp, ps, maxpos, selp, ncp, pa, ml])?; }
+                // opt-fix FERRITE_ATTN_L2PF=D (default 0 = off): attn_tc_pf_b + L2 bulk prefetch D tiles ahead (bit-identical)
+                // FERRITE_ATTN_X=1: attn_tc_l2_b (QSA indices staged in SMEM, zero-Q rows not stored); FERRITE_ATTN_L2PF=D adds the
+                // L2 prefetch in passes of <= FERRITE_ATTN_L2PF_MAXM rows (default 8; more rows duplicate the requests)
+                let (ax, d, dmax) = attn_x();
+                let pfd = if mm as usize <= dmax { d } else { 0 } | if ax & 1 != 0 { 256 } else { 0 };
+                if pfd > 0 {
+                    unsafe { kb.attn_tc_l2.launch((16, 2, mm), (128, 1, 1), 0, s.s, &mut args![qo, kcp, vcp, pp, ps, maxpos, selp, ncp, pa, ml, pfd])?; }
+                } else {
+                    unsafe { kb.attn_tc.launch((16, 2, mm), (128, 1, 1), 0, s.s, &mut args![qo, kcp, vcp, pp, ps, maxpos, selp, ncp, pa, ml])?; }
+                }
                 launch2(&kb.attn_comb, (ATTN_NQ as u32, mm), 256, 0, s, &mut args![pa, ml, qg, pp, ncp, gt])?;
             }
         } else {
@@ -1505,6 +1595,9 @@ impl Model {
         let mut p_wy_ch = 0u64;
         let mut p_wy_sc = 0u64;
         let wy_wave = env_usize("FERRITE_WY_WAVE", 6).max(1);
+        // FP16 GDN state rounding interval of the single-segment prefill WY path, in 64-row chunks from the pass start (the old
+        // code rounded at every wave boundary, so the output depended on FERRITE_WY_WAVE; 6 = the old default-wave numerics).
+        let wy_rnd = env_usize("FERRITE_WY_RND", 6) as i32;
         // FERRITE_GDN_FAST bit mask (prefill only): 1 parallel logf, 2 vector glue in prep, 4 interleaved mma in prep, 8 recur glue, 16 gdn_pre fused into prep, 32 interleaved inversion chains, 64 4-wide conv,
         // 128 recurrence of wave w overlapped with prep of wave w+1 (two alternating wave buffer sets)
         let gfast = if verify { 0 } else { gdn_fast() };
@@ -1666,6 +1759,7 @@ impl Model {
                 let mhc_rinv = rinv_ok && l.mhc.mx.is_some();
                 let mhc_mix_wb = mhc_rinv && m >= 128 && env_bool("FERRITE_MIX_WB", true) && bt.tc.as_ref().map(|t| t.gx.on(crate::tc::GX_MX8, m)).unwrap_or(false);
                 let mut mix_out_deferred: Option<(&Lin, u64, usize)> = None;
+                let mut prepacked: Option<(u64, u64)> = None;
                 match &l.mix {
                     Mix::Gdn { qkv, z, b: wb, a: wa, conv, a_log, dt_bias, norm, out } => {
                         if m >= 64 {
@@ -1707,6 +1801,12 @@ impl Model {
                         let gsub = bt.prof.is_some() && std::env::var("FERRITE_GDN_SUBPROF").is_ok();
                         if gsub { self.mark("g_conv")?; }
                         let (zp, bap, al, dtb, nw, st, go) = (b.z.ptr, b.ba.ptr, *a_log, *dt_bias, *norm, lsl.st.as_ref().unwrap().ptr, b.gout.ptr);
+                        // opt-pre3 FERRITE_HCF bit 16 (with 4): gdn_post writes the MXFP8 operand of the deferred mix_out GEMM directly
+                        let gpp: Option<(u64, u64)> = if hcf() & 20 == 20 && !tapping && mhc_mix_wb && out.n == D && out.fmt == crate::tc::MX8 && out.k % 128 == 0 && out.k == GDN_VDIM {
+                            let tcx = bt.tc.as_ref().unwrap();
+                            Some((tcx.gx.scratch(0, m * GDN_VDIM, s)?, tcx.gx.scratch(1, m * GDN_VDIM / 32, s)?))
+                        } else { None };
+                        prepacked = gpp;
                         let (gb, db, kbp) = if verify {
                             (
                                 gbuf_base + li as u64 * vcap_u * (GDN_NV as u64) * 4,
@@ -1745,38 +1845,45 @@ impl Model {
                                 launch2(&kb.gwy_prep_f, (GDN_NV as u32, cn0 as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_ch0, w0, u0, a0, k0, q0, g0])?;
                                 cuda::set_pdl_paused(false);
                                 if gsub { self.mark("g_prep")?; }
+                                let carry = b.wy_carry.ptr;
                                 for i in 0..wy_waves.len() {
                                     let (c_off, _cn_w, p_sc_w) = wy_waves[i];
                                     let p_ch_r = p_wy_ch + (c_off * 16) as u64;
                                     let (rw, ru, ra, rk, rq, rg) = set(i);
+                                    let (cbase, last) = (c_off as i32, (i + 1 == wy_waves.len()) as i32);
                                     if i + 1 < wy_waves.len() {
                                         let (c_off_n, cn_n, _) = wy_waves[i + 1];
                                         let p_ch_p = p_wy_ch + (c_off_n * 16) as u64;
                                         let (pw, pu, pa, pk, pq_, pg) = set(i + 1);
                                         let nry = 2i32;
                                         launch2(&kb.gwy_combo_f, (GDN_NV as u32, 2 + cn_n as u32), 128, 47104, s,
-                                            &mut args![ga, gq, kbp, gb, gbe, p_ch_p, pw, pu, pa, pk, pq_, pg, rw, ru, ra, rk, rq, rg, p_ch_r, p_sc_w, st, db, gy, vf, nry])?;
+                                            &mut args![ga, gq, kbp, gb, gbe, p_ch_p, pw, pu, pa, pk, pq_, pg, rw, ru, ra, rk, rq, rg, p_ch_r, p_sc_w, st, db, gy, vf, nry, carry, cbase, wy_rnd, last])?;
                                     } else {
-                                        launch2(&kb.gwy_recur_f, (GDN_NV as u32, 2), 128, 45056, s, &mut args![rw, ru, ra, rk, rq, rg, p_ch_r, p_sc_w, st, db, gy, vf])?;
+                                        launch2(&kb.gwy_recur_f, (GDN_NV as u32, 2), 128, 45056, s, &mut args![rw, ru, ra, rk, rq, rg, p_ch_r, p_sc_w, st, db, gy, vf, carry, cbase, wy_rnd, last])?;
                                     }
                                 }
                                 if gsub { self.mark("g_combo")?; }
                             } else if !wy_waves.is_empty() {
-                                for &(c_off, cn_w, p_sc_w) in &wy_waves {
+                                let carry = b.wy_carry.ptr;
+                                for (i, &(c_off, cn_w, p_sc_w)) in wy_waves.iter().enumerate() {
                                     let p_ch_w = p_wy_ch + (c_off * 16) as u64;
+                                    let (cbase, last) = (c_off as i32, (i + 1 == wy_waves.len()) as i32);
                                     launch2(kprep, (GDN_NV as u32, cn_w as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_ch_w, ww, wu, wa_, wk, wq, wg])?;
                                     cuda::set_pdl_paused(false);
                                     if gsub { self.mark("g_prep")?; }
-                                    launch2(krecur, (GDN_NV as u32, 2), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_ch_w, p_sc_w, st, db, gy, vf])?;
+                                    launch2(krecur, (GDN_NV as u32, 2), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_ch_w, p_sc_w, st, db, gy, vf, carry, cbase, wy_rnd, last])?;
                                     if gsub { self.mark("g_recur")?; }
                                 }
                             } else {
                                 launch2(kprep, (GDN_NV as u32, wy_nch as u32), 128, 47104, s, &mut args![ga, gq, kbp, gb, gbe, p_wy_ch, ww, wu, wa_, wk, wq, wg])?;
                                 cuda::set_pdl_paused(false);
-                                launch2(krecur, (GDN_NV as u32, 2 * ns), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_wy_ch, p_wy_sc, st, db, gy, vf])?;
+                                // one launch for all chunks: rounding points inside it only for single-segment prefill (as with waves)
+                                let carry = if !verify && nseg == 1 { b.wy_carry.ptr } else { 0u64 };
+                                let (cbase, last) = (0i32, 1i32);
+                                launch2(krecur, (GDN_NV as u32, 2 * ns), 128, 45056, s, &mut args![ww, wu, wa_, wk, wq, wg, p_wy_ch, p_wy_sc, st, db, gy, vf, carry, cbase, wy_rnd, last])?;
                             }
                             if gsub { self.mark("g_wy")?; }
-                            launch2(&kb.gpost, (8, mm), 128, 0, s, &mut args![gy, zp, nw, go])?;
+                            if let Some((pq_, ps_)) = gpp { let nul = 0u64; launch2(&kb.hcf_gpp, (8, mm), 128, 0, s, &mut args![gy, zp, nw, nul, pq_, ps_])?; } else { launch2(&kb.gpost, (8, mm), 128, 0, s, &mut args![gy, zp, nw, go])?; }
                         } else if m >= bt.gdn_scan_min {
                             let (gq, gbe, gy) = (b.gq.ptr, b.gbeta.ptr, b.gy.ptr);
                             launch2(&kb.gpre, (4, mm), 128, 0, s, &mut args![ga, bap, al, dtb, gq, kbp, gb, gbe])?;
@@ -1797,7 +1904,7 @@ impl Model {
                             } else {
                                 launch2(&kb.gscan, (GDN_NV as u32, ns), 128, 0, s, &mut args![ga, gq, kbp, gb, gbe, st, p_seg, db, gy, vf])?;
                             }
-                            launch2(&kb.gpost, (8, mm), 128, 0, s, &mut args![gy, zp, nw, go])?;
+                            if let Some((pq_, ps_)) = gpp { let nul = 0u64; launch2(&kb.hcf_gpp, (8, mm), 128, 0, s, &mut args![gy, zp, nw, nul, pq_, ps_])?; } else { launch2(&kb.gpost, (8, mm), 128, 0, s, &mut args![gy, zp, nw, go])?; }
                         } else {
                             launch2(&kb.gdn_head, (GDN_NV as u32, ns), 128, 128 * 128 * 4, s, &mut args![ga, zp, bap, al, dtb, nw, st, go, p_seg, gb, db, kbp, vf])?;
                         }
@@ -1962,7 +2069,7 @@ impl Model {
                     }
                 }
                 if let Some((mo, x_ptr, k_dim)) = mix_out_deferred {
-                    self.mix_wb_hc_read_stripped(mo, x_ptr, k_dim, b.inj_a.ptr, &l.mhc, b.inj_m.ptr, m, hc_strip)?;
+                    self.mix_wb_hc_read_stripped(mo, x_ptr, k_dim, b.inj_a.ptr, &l.mhc, b.inj_m.ptr, m, hc_strip, prepacked)?;
                     self.mark("mix_wb_hc")?;
                 } else if mhc_rinv && hc_strip > 0 && m > hc_strip {
                     self.wb_hc_read_stripped(false, 0, b.inj_a.ptr, &l.mhc, b.inj_m.ptr, m, hc_strip)?;
@@ -3262,6 +3369,25 @@ fn host_timing() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_bool("FERRITE_HOSTT", false))
 }
+/// opt-pre3 FERRITE_HCF (default 0) bit mask: 1 = row-tile HC down + fused act (kernels/hcf.cu), 2 = row-tile HC up + mix,
+/// 4 = mix_out GEMM and its HC write-back epilogue split (epilogue per 1024-row strip so h stays L2-resident; bit-identical),
+/// 8 (with 4) = the mix_out GEMM per strip as well, 16 (with 4) = GDN gdn_post writes the MXFP8 mix_out operand (no bf16 gout).
+/// FERRITE_HCF_DW (default 2): down variant: 2 = 8 warps x 2 fragments, 1 = 8 x 1 (2 CTAs/token tile), 16 = 16 warps x 1,
+/// 3 = warp-specialised (8 mma warps + 4 quantiser warps, named-barrier ring).
+/// FERRITE_HCF_US (default 0): up variant for bit 2: 0 = weight-stationary hcf_up_wst (FERRITE_HCF_UG CTAs, default 96),
+/// 2|4|8 = row-tile hcf_up_s* with that many column splits (slower). All bit-identical to gx_dense_xqh2 / upmix_x3.
+fn hcf() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("FERRITE_HCF", 0))
+}
+fn hcf_dw() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match env_usize("FERRITE_HCF_DW", 2) { 1 => 1, 3 => 3, 16 => 16, _ => 2 })
+}
+fn hcf_us() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match env_usize("FERRITE_HCF_US", 0) { 2 => 2, 4 => 4, 8 => 8, _ => 0 })
+}
 fn hcx() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| { env_usize("FERRITE_HCX", HCX_DEFAULT) })
@@ -3302,6 +3428,10 @@ fn subprof() -> bool {
     *V.get_or_init(|| { env_bool("FERRITE_SUBPROF", false) })
 }
 /// FERRITE_GDN_FAST bit mask, read once.
+fn attn_x() -> (usize, i32, usize) {
+    static V: std::sync::OnceLock<(usize, i32, usize)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| (env_usize("FERRITE_ATTN_X", 0), env_usize("FERRITE_ATTN_L2PF", 0).min(255) as i32, env_usize("FERRITE_ATTN_L2PF_MAXM", 8)))
+}
 fn gdn_fast() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| { env_usize("FERRITE_GDN_FAST", GDN_FAST_DEFAULT) })
