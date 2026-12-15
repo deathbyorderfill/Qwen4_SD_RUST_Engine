@@ -115,3 +115,44 @@ Prefill is not idle anywhere: the profiled stage sum equals wall time. A large p
 2. Rewrite the GDN WY prep (about 20 ms).
 3. HC-down with a deterministic split-K (about 10–12 ms; not bit-identical).
 4. Fuse the QSA top-k threshold into the scorer.
+
+## Round 3 (2026-12-15): decode gaps; prefill rewrites (negative)
+
+Added to the `nvfp2-spark-fast` preset. All switches are default off and bit-identical: rowseq PASS, prefilldet 0, oracle 618/708 with hashall identical to round 2.
+
+| Switch | What | Measured |
+|---|---|---|
+| `FERRITE_SFF=3` | fused-expert kernel: CTAs take their next unit from a global counter (gate/up units first, then down); down weights are requested before the input wait | expert launch at M=1: 46.1 → 40.7 µs; M=24 at 95 % of the 248 GB/s ceiling |
+| `FERRITE_SMALLM32=1` | 32-row passes stay on the small-M kernels (coalesced dense, SFF, split attention, head screen) | M=32 multi-slot: 37.5 → 29.4 ms |
+| `FERRITE_GDN_PF=3` | GDN scan/conv issue their state and weight loads before the PDL wait, and prefetch the next row | GDN chain at M=6: about 34 → 25 µs per layer |
+| `FERRITE_HCWB_PF=1` | HC write-back issues its 36 MoE-combine loads together instead of one after another | −0.15 to −0.3 ms per pass at M ≤ 8 |
+| `FERRITE_COAL_XB=1` | 9–16-row coalesced kernels issue all input loads before the multiply chain | −0.2 to −0.3 ms at M=12–16 |
+
+Real decode (accept.py, 4 runs each, interleaved): code 245.8 → 251.4, prose 140.3 → 143.9, structured 339.6 → 354.2 tok/s.
+
+Decode bytes ledger:
+- M=1: 87 % of the ideal pass time.
+- M=6: 85 %.
+- Still open:
+  - decode attention (37–45 % of ceiling);
+  - router/top-k (about 6 µs per layer);
+  - the multi-slot HC chain (about 3 ms at M=24).
+
+Prefill rewrites were tried in branch work `opt-pre2` (not merged). Both are bit-identical, and both gained only 0–2 %:
+- **Fused MoE combine into the down kernel:** the down kernel is DRAM-bound (about 206 GB/s), so the fusion only moves the 64 MiB slot read from one kernel to another.
+- **GDN WY prep:** at full size it is bandwidth-bound on the W/U stores, not latency-bound.
+- **Possible latent bug:** in the baseline, `FERRITE_WY_WAVE=4` changes the `long_qsa` oracle output, so wave size is not output-invariant.
+
+### SparkModelBench (full 7 lanes, scored locally, not submitted)
+
+| Pillar | Round 1 | Round 2 | Round 3 |
+|---|---|---|---|
+| quality | 20.0 | 20.0 | 20.0 |
+| fidelity | 19.5 | 19.5 | 19.5 |
+| C4 | 14.6 (18.89 s) | 15.4 (17.35 s) | 15.2 (17.71 s; runs 16.97–17.75 s, random-salt noise) |
+| prefill | 9.7 | 9.8 | 9.8 (6556 → 5790 tok/s, 8K → 262K) |
+| decode | 8.9 | 9.4 | 9.7 (255 / 138 / 368 tok/s) |
+| concurrency | 5.9 | 6.5 | 6.7 (4 streams: 394 tok/s) |
+| **total** | **78.7** | **80.6** | **80.8** |
+
+The remaining gap to the entries above is prefill (9.8 vs 11.0–11.7) and C4. Prefill is DRAM-traffic-bound between stages. The next step there is keeping intermediates on chip across stages, not more per-kernel tuning.

@@ -136,6 +136,8 @@ pub struct Tc {
     coal_dense: bool,
     /// opt-dec FERRITE_SFF: fused persistent gu+dn launch (tc_sff_nt*), per-entry counters in sff_done
     pub sff: bool,
+    /// opt-dec2: FERRITE_SFF=2 selects tc_sff2_nt* (gate/up and down in one 2-slot ring, bit-identical)
+    sff_mode: usize,
     sff_done: DBuf,
     pub gx: Gx,
 }
@@ -414,6 +416,12 @@ fn pmoe4_nv_smem(st: usize) -> usize {
 }
 /// FERRITE_ROWINV (default 1): row-shape-invariant decode numerics; 0 = the previous kernel selection by row count.
 pub fn rowinv() -> bool { env_bool("FERRITE_ROWINV", true) }
+/// opt-dec2 FERRITE_SMALLM32=1 (default off): passes of exactly 32 rows stay on the small-M kernel families (coalesced dense,
+/// SFF experts, split attention, head screen) instead of switching to the tiled/prefill families at 32 rows. The single-slot
+/// warp projections keep their 31-row limit (their 32-row variant is slower than the coalesced kernels).
+pub fn smallm32() -> bool { static V: OnceLock<bool> = OnceLock::new(); *V.get_or_init(|| env_bool("FERRITE_SMALLM32", false)) }
+/// first row count that uses the tiled/prefill kernel families (32, or 33 with FERRITE_SMALLM32)
+pub fn tiled_from() -> usize { if smallm32() { 33 } else { 32 } }
 fn warp_mb(m: usize) -> usize { if m <= 1 { 1 } else if m <= 4 { 4 } else if m <= 8 { 8 } else if m <= 12 { 12 } else if m <= 16 { 16 } else if m <= 24 { 24 } else { 32 } }
 fn ct_of(m: usize) -> usize { if m <= 8 { 1 } else if m <= 16 { 2 } else if m <= 32 { 4 } else { 8 } }
 /// shared memory of tc_mxf8_upmix_x4 (UX4_SMEM in tcg.cu)
@@ -478,7 +486,7 @@ impl Tc {
                 }
             }
         }
-        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_warp_moe_sf4d5_gu_sw_c1", "tc_warp_moe_sf4d5_gu_sw_c8", "tc_warp_moe_sf4d6_gu_sw_c1", "tc_warp_moe_sf4d6_gu_sw_c8", "tc_warp_moe_sf4d5_dn_h32_c1", "tc_warp_moe_sf4d5_dn_h32_c8", "tc_warp_moe_sf4d6_dn_h32_c1", "tc_warp_moe_sf4d6_dn_h32_c8", "tc_warp_moe_sf4d5_dn_c1", "tc_warp_moe_sf4d5_dn_c8", "tc_warp_moe_sf4d6_dn_c1", "tc_warp_moe_sf4d6_dn_c8", "tc_moe_sf4d5_dn_h32", "tc_moe_sf4d6_dn_h32", "tc_moe_sf4d5_dn", "tc_moe_sf4d6_dn", "tc_pmoe_sf4d5_g1", "tc_pmoe_sf4d5_g0", "tc_pmoe_sf4d6_g1", "tc_pmoe_sf4d6_g0", "tc_sfk_gu_nt1", "tc_sfk_gu_nt2", "tc_sfk_gu_nt3", "tc_sfk_gu_nt4", "tc_sfk_dn_nt1", "tc_sfk_dn_nt2", "tc_sfk_dn_nt3", "tc_sfk_dn_nt4", "sfk_init_lut", "tc_sfp_gu_nt1", "tc_sfp_gu_nt2", "tc_sfp_gu_nt3", "tc_sfp_gu_nt4", "tc_sfp_dn_nt1", "tc_sfp_dn_nt2", "tc_sfp_dn_nt3", "tc_sfp_dn_nt4", "tc_sff_nt1", "tc_sff_nt2", "tc_sff_nt3", "tc_sff_nt4", "tc_pmq_sf4d6_g1", "tc_pmq_sf4d6_g0", "tc_pmq_sf4d6_g1_sw", "tc_pmq_dn_r4", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2", "tc_pmoe_sf4d5_g1_pf", "tc_pmoe_sf4d5_g0_pf", "tc_pmoe_sf4d6_g1_pf", "tc_pmoe_sf4d6_g0_pf", "tc_pmoe_sf4d5_g1_t128", "tc_pmoe_sf4d5_g0_t128", "tc_pmoe_sf4d6_g1_t128", "tc_pmoe_sf4d6_g0_t128", "tc_pmoe_sf4d5_g1_pf_t128", "tc_pmoe_sf4d5_g0_pf_t128", "tc_pmoe_sf4d6_g1_pf_t128", "tc_pmoe_sf4d6_g0_pf_t128"] {
+        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_warp_moe_sf4d5_gu_sw_c1", "tc_warp_moe_sf4d5_gu_sw_c8", "tc_warp_moe_sf4d6_gu_sw_c1", "tc_warp_moe_sf4d6_gu_sw_c8", "tc_warp_moe_sf4d5_dn_h32_c1", "tc_warp_moe_sf4d5_dn_h32_c8", "tc_warp_moe_sf4d6_dn_h32_c1", "tc_warp_moe_sf4d6_dn_h32_c8", "tc_warp_moe_sf4d5_dn_c1", "tc_warp_moe_sf4d5_dn_c8", "tc_warp_moe_sf4d6_dn_c1", "tc_warp_moe_sf4d6_dn_c8", "tc_moe_sf4d5_dn_h32", "tc_moe_sf4d6_dn_h32", "tc_moe_sf4d5_dn", "tc_moe_sf4d6_dn", "tc_pmoe_sf4d5_g1", "tc_pmoe_sf4d5_g0", "tc_pmoe_sf4d6_g1", "tc_pmoe_sf4d6_g0", "tc_sfk_gu_nt1", "tc_sfk_gu_nt2", "tc_sfk_gu_nt3", "tc_sfk_gu_nt4", "tc_sfk_dn_nt1", "tc_sfk_dn_nt2", "tc_sfk_dn_nt3", "tc_sfk_dn_nt4", "sfk_init_lut", "tc_sfp_gu_nt1", "tc_sfp_gu_nt2", "tc_sfp_gu_nt3", "tc_sfp_gu_nt4", "tc_sfp_dn_nt1", "tc_sfp_dn_nt2", "tc_sfp_dn_nt3", "tc_sfp_dn_nt4", "tc_sff_nt1", "tc_sff_nt2", "tc_sff_nt3", "tc_sff_nt4", "tc_sff2_nt1", "tc_sff2_nt2", "tc_sff2_nt3", "tc_sff2_nt4", "tc_sff3_nt1", "tc_sff3_nt2", "tc_sff3_nt3", "tc_sff3_nt4", "tc_pmq_sf4d6_g1", "tc_pmq_sf4d6_g0", "tc_pmq_sf4d6_g1_sw", "tc_pmq_dn_r4", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2", "tc_pmoe_sf4d5_g1_pf", "tc_pmoe_sf4d5_g0_pf", "tc_pmoe_sf4d6_g1_pf", "tc_pmoe_sf4d6_g0_pf", "tc_pmoe_sf4d5_g1_t128", "tc_pmoe_sf4d5_g0_t128", "tc_pmoe_sf4d6_g1_t128", "tc_pmoe_sf4d6_g0_t128", "tc_pmoe_sf4d5_g1_pf_t128", "tc_pmoe_sf4d5_g0_pf_t128", "tc_pmoe_sf4d6_g1_pf_t128", "tc_pmoe_sf4d6_g0_pf_t128"] {
             f.insert(n.into(), m.func(n)?);
         }
         { let fx = m.func("tc_mxf8_upmix_x4")?; fx.set_max_dyn_smem(UX4_SMEM as i32)?; f.insert("tc_mxf8_upmix_x4".into(), fx); }
@@ -494,11 +502,15 @@ impl Tc {
                 let nu = format!("tc_upmix_f{fm}_c{ct}"); f.insert(nu.clone(), m.func(&nu)?);
             }
         }
+        // opt-dec2 FERRITE_COAL_XB=1 (default off): the 2-tile coalesced kernels (9-16 rows) issue every token tile's X loads before
+        // their mma chain (bit-identical; kernels *_xb_* in tcg.cu); registered under the usual names so every caller uses them
+        let xb = env_bool("FERRITE_COAL_XB", false);
         for ct in [1usize, 2, 4] {
-            let nm = format!("tc_coal_multi_mix_c{ct}"); f.insert(nm.clone(), m.func(&nm)?);
-            let nu = format!("tc_coal_upmix_f3_c{ct}"); f.insert(nu.clone(), m.func(&nu)?);
+            let x = if xb && ct == 2 { "_xb" } else { "" }; // 4-tile _xb variants measured slower (multi_mix_xb_c4 spills)
+            let nm = format!("tc_coal_multi_mix_c{ct}"); f.insert(nm, m.func(&format!("tc_coal_multi_mix{x}_c{ct}"))?);
+            let nu = format!("tc_coal_upmix_f3_c{ct}"); f.insert(nu, m.func(&format!("tc_coal_upmix{x}_f3_c{ct}"))?);
             for fm in [0usize, 1, 3, 4] {
-                let nd = format!("tc_coal_dense_f{fm}_c{ct}"); f.insert(nd.clone(), m.func(&nd)?);
+                let nd = format!("tc_coal_dense_f{fm}_c{ct}"); f.insert(nd, m.func(&format!("tc_coal_dense{x}_f{fm}_c{ct}"))?);
             }
         }
         for gu in [0, 1] {
@@ -545,6 +557,8 @@ impl Tc {
             f[&format!("tc_sfp_gu_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
             f[&format!("tc_sfp_dn_nt{nt}")].set_max_dyn_smem(SFP_DN_SMEM as i32)?;
             f[&format!("tc_sff_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM.max(SFP_DN_SMEM) as i32)?;
+            f[&format!("tc_sff2_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
+            f[&format!("tc_sff3_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
         }
         let sff_done = { let d = DBuf::new(4096)?; d.zero()?; d };
         let tc = Tc {
@@ -562,17 +576,17 @@ impl Tc {
             plan_free: env_bool("FERRITE_TC_PLANFREE", false),
             wt_gu: env_usize("FERRITE_TC_WTGU", 1),
             wt_dn: env_usize("FERRITE_TC_WTDN", 1),
-            tiled_min: if env_bool("FERRITE_TC_TILED", true) { env_usize("FERRITE_TC_TILED_MIN", 32) } else { usize::MAX },
+            tiled_min: if env_bool("FERRITE_TC_TILED", true) { env_usize("FERRITE_TC_TILED_MIN", tiled_from()) } else { usize::MAX },
             tiled_nmin: env_usize("FERRITE_TC_TILED_NMIN", 256),
             ksinline: env_bool("FERRITE_TC_KSINLINE", true),
-            mx8_mma_min: if env_bool("FERRITE_MX8_MMA", true) { env_usize("FERRITE_MX8_MMA_MIN", 32) } else { usize::MAX },
+            mx8_mma_min: if env_bool("FERRITE_MX8_MMA", true) { env_usize("FERRITE_MX8_MMA_MIN", tiled_from()) } else { usize::MAX },
             moe_nvf4_mma: env_bool("FERRITE_MOE_NVF4_MMA", true),
             warp_maxm: env_usize("FERRITE_WARP_MAXM", 6),
             warp_w_maxm: env_usize("FERRITE_WARP_W_MAXM", if rowinv() { 31 } else { env_usize("FERRITE_WARP_MAXM", 6) }).min(32),
             warp_t_maxm: env_usize("FERRITE_WARP_T_MAXM", if rowinv() { 0 } else { env_usize("FERRITE_WARP_MAXM", 6) }).min(32),
             warp_sub: env_usize("FERRITE_WARP_SUB", if rowinv() { 8 } else { 32 }).clamp(1, 32),
             cls: std::cell::Cell::new(0),
-            warp_moe_maxm: env_usize("FERRITE_WARP_MOE_MAXM", if rowinv() { 31 } else { 16 }),
+            warp_moe_maxm: env_usize("FERRITE_WARP_MOE_MAXM", if rowinv() { tiled_from() - 1 } else { 16 }),
             moe_chunk_ovr: { let c = env_usize("FERRITE_MOE_CHUNK", 0); if c == 0 { 0 } else { c.max(16) } },
             pmoe_pf: env_bool("FERRITE_PMOE_PF", false),
             pmoe_t128: env_bool("FERRITE_PMOE_T128", false),
@@ -592,7 +606,7 @@ impl Tc {
             csm_mx8_max: env_usize("FERRITE_CSM_MX8_MAX", 16),
             csm_b64: env_bool("FERRITE_CSM_B64", false),
             coal_dense: env_bool("FERRITE_COAL_DENSE", true),
-            sff: env_bool("FERRITE_SFF", false), sff_done,
+            sff: env_usize("FERRITE_SFF", 0) != 0, sff_mode: env_usize("FERRITE_SFF", 0), sff_done,
             gx: Gx::load()?,
         };
         tc.sfk_init()?;
@@ -1160,14 +1174,22 @@ impl Tc {
         unsafe { f.launch((self.sfp_grid, 1, 1), (288, 1, 1), SFP_GU_SMEM, s.s, &mut args![ep, ent, nexp, prs, x, eact])?; }
         Ok(())
     }
+    /// opt-dec2 FERRITE_SFF_TRACE (measurement only): arm (buf != 0) / disarm the fused-expert timestamp trace
+    pub fn sff_trace_arm(&self, buf: u64) -> R<()> {
+        crate::cuda::ctx_sync()?;
+        self._m.set_global_bytes("g_sfftr_n", &0i32.to_le_bytes())?;
+        self._m.set_global_bytes("g_sfftr", &buf.to_le_bytes())?;
+        Ok(())
+    }
     /// opt-dec FERRITE_SFF: sfp_gu + sfp_dn in one persistent launch (bit-identical).
     pub fn sff(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, y: u64, m: usize, s: &Stream) -> R<()> {
         let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
         let y = if bfo != 0 { self.dn_bf } else { y };
         let nt = ((m + 7) / 8).clamp(1, 4);
-        let f = &self.f[&format!("tc_sff_nt{nt}")];
+        let (kn, smem) = if self.sff_mode == 3 { ("tc_sff3_nt", SFP_GU_SMEM) } else if self.sff_mode == 2 { ("tc_sff2_nt", SFP_GU_SMEM) } else { ("tc_sff_nt", SFP_GU_SMEM.max(SFP_DN_SMEM)) };
+        let f = &self.f[&format!("{kn}{nt}")];
         let done = self.sff_done.ptr;
-        unsafe { f.launch((self.sfp_grid, 1, 1), (288, 1, 1), SFP_GU_SMEM.max(SFP_DN_SMEM), s.s, &mut args![ep, ent, nexp, prs, x, eact, y, bfo, done])?; }
+        unsafe { f.launch((self.sfp_grid, 1, 1), (288, 1, 1), smem, s.s, &mut args![ep, ent, nexp, prs, x, eact, y, bfo, done])?; }
         Ok(())
     }
     /// SFP down projection from the rotated eact of sfk_gu / sfp_gu.
