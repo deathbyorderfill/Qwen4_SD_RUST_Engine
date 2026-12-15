@@ -55,6 +55,11 @@ case "$PRESET" in
         export FERRITE_FP4_OUT="${FERRITE_FP4_OUT:-0}" FERRITE_FP4_Z="${FERRITE_FP4_Z:-0}" FERRITE_SHARED_FP4="${FERRITE_SHARED_FP4:-0}"
         export FERRITE_SF4D_P="${FERRITE_SF4D_P:-1}" FERRITE_PMOE_P="${FERRITE_PMOE_P:-1}"
         export FERRITE_WARP_SUB="${FERRITE_WARP_SUB:-16}" FERRITE_SCHED_ALT="${FERRITE_SCHED_ALT:-1}"
+        # 2026-12-14 round 2 (docs/SF4D_COMBINED_2026-12-14.md): decode L2 prefetch / attention prefetch / fused experts,
+        # prefill HC-down + GDN + QSA tweaks (all bit-identical), C4 scheduler switches.
+        export FERRITE_PF="${FERRITE_PF:-1}" FERRITE_ATTN_PF="${FERRITE_ATTN_PF:-1}" FERRITE_SFF="${FERRITE_SFF:-1}"
+        export FERRITE_HCDN2="${FERRITE_HCDN2:-5}" FERRITE_GDN_FAST="${FERRITE_GDN_FAST:-511}" FERRITE_QSA_XR="${FERRITE_QSA_XR:-1}" FERRITE_QSA_KEYS_MIB="${FERRITE_QSA_KEYS_MIB:-16}"
+        export FERRITE_DF_SURV_TAU="${FERRITE_DF_SURV_TAU:-0.3}" FERRITE_DF_MIN_KEEP="${FERRITE_DF_MIN_KEEP:-2}" FERRITE_ALT_TAIL1="${FERRITE_ALT_TAIL1:-1}" FERRITE_ALT_GAP_MS="${FERRITE_ALT_GAP_MS:-1700}"
         ;;
     nvfp2|nvfp2-spark|sf4d|sf4d-spark|fp2)
         if [[ -z "${FERRITE_MODEL:-}" ]]; then
