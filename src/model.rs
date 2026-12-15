@@ -34,7 +34,7 @@ pub const VOCAB: usize = 248320;
 const EOS: i64 = 248044;
 /// FP4-screened head: candidates re-scored per logit row, and the most logit rows a pass may have to use it.
 const H2_K: usize = 256;
-const H2_MAXNL: usize = 31;
+const H2_MAXNL: usize = 32; // buffers; the default limit stays 31 (32 with FERRITE_SMALLM32)
 
 // Row-dependence bisect taps (test-rowbisect only): when armed, forward_v runs un-graphed, syncs after every stage and copies
 // one row of each intermediate tensor to the host. kind: 0 bf16, 1 f32, 2 i32.
@@ -203,7 +203,7 @@ pub struct Row { pub slot: usize, pub tok: u32, pub pos: usize, pub logits: bool
 struct Kb {
     bf: Vec<Func>, fp4: Vec<Func>,
     embed: Func, to_bf16: Func, hc_norm: Func, hc_inject: Func, hc_act: Func, hc_act_mx8: Func, hc_mix: Func, hc_mixp: Func, hc_wb: Func, hc_wb_norm: Func, hc_wb_norm_s4: Func, hc_wb_rinv: Func, hc_wb_rinv_v4: Func, ple_nr_x: Func, ple_conv_x: Func, ple_tail_x: Func,
-    gdn_conv: Func, gdn_conv_par: Func, gdn_head: Func, gdn_ba_mma: Func, conv_commit: Func, gdn_commit: Func,
+    gdn_conv: Func, gdn_conv_pf: Func, gdn_conv_par: Func, gdn_head: Func, gdn_ba_mma: Func, conv_commit: Func, gdn_commit: Func,
     gpre: Func, gscan: Func, gscan_w32: Func, gscan_k4: Func, gscan_lazy_k4: Func, gpost: Func, gcommit2: Func, ccommit2: Func, gcommit_all: Func, ccommit_all: Func,
     gwy_prep: Func, gwy_recur: Func, gwy_prep_f: Func, gwy_recur_f: Func, gpre_gb_f: Func, gdn_conv_par_f: Func, gwy_combo_f: Func,
     attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_direct: Func, attn_tc_direct_x2: Func, attn_tc_direct_abl: Func, attn_tc_fa8: Func, attn_tc_fa8_seg: Func, attn_tc_qsa_union16: Func, attn_tc_qsa_union8: Func, attn_tc_qsa_union8p: Func, attn_tc_qsa_union4: Func, attn_comb: Func,
@@ -717,11 +717,12 @@ impl Model {
             bf: vec![f("bf16_gemm_m1")?, f("bf16_gemm_m2")?, f("bf16_gemm_m4")?, f("bf16_gemm_m8")?, f("bf16_gemm_m16")?],
             fp4: vec![f("fp4_gemm_m1")?, f("fp4_gemm_m2")?, f("fp4_gemm_m4")?, f("fp4_gemm_m8")?, f("fp4_gemm_m16")?],
             embed: f("embed_b")?, to_bf16: f("to_bf16_b")?, hc_norm: f("hc_norm_b")?, hc_inject: f("hc_inject_b")?, hc_act: f("hc_act_b")?, hc_act_mx8: f("hc_act_mx8_b")?,
-            hc_mix: f("hc_mix_b")?, hc_mixp: f("hc_mix_p")?, hc_wb: f("hc_writeback_b")?, hc_wb_norm: f("hc_wb_norm_b")?, hc_wb_norm_s4: f("hc_wb_norm_s4_b")?, hc_wb_rinv: f("hc_wb_rinv_b")?, hc_wb_rinv_v4: f("hc_wb_rinv_v4_b")?,
-            gdn_conv: f("gdn_conv_v4_b")?, gdn_conv_par: f("gdn_conv_par_b")?, gdn_head: f("gdn_head_b")?, gdn_ba_mma: f("gdn_ba_mma_b")?, conv_commit: f("gdn_conv_commit_b")?, gdn_commit: f("gdn_commit_b")?,
+            hc_mix: f("hc_mix_b")?, hc_mixp: f("hc_mix_p")?, hc_wb: f("hc_writeback_b")?, hc_wb_norm: f("hc_wb_norm_b")?, hc_wb_norm_s4: f(if env_bool("FERRITE_HCWB_PF", false) { "hc_wb_norm_s4p_b" } else { "hc_wb_norm_s4_b" })?, hc_wb_rinv: f("hc_wb_rinv_b")?, hc_wb_rinv_v4: f("hc_wb_rinv_v4_b")?,
+            gdn_conv: f("gdn_conv_v4_b")?, gdn_conv_pf: f("gdn_conv_v4_pf_b")?, gdn_conv_par: f("gdn_conv_par_b")?, gdn_head: f("gdn_head_b")?, gdn_ba_mma: f("gdn_ba_mma_b")?, conv_commit: f("gdn_conv_commit_b")?, gdn_commit: f("gdn_commit_b")?,
             gpre: f("gdn_pre_b")?, gscan: f("gdn_scan_b")?, gscan_w32: f("gdn_scan_w32_b")?,
             gscan_k4: f(if gdn_fp16 { "gdn_scan_k4_h16_b" } else { "gdn_scan_k4_b" })?,
-            gscan_lazy_k4: f(if gdn_fp16 { "gdn_lazy_scan_k4_h16_b" } else { "gdn_lazy_scan_k4_b" })?,
+            // opt-dec2 FERRITE_GDN_PF=1: latency-trimmed lazy FP16 scan (state + pending rows read before the PDL wait), bit-identical
+            gscan_lazy_k4: f(if gdn_fp16 { if gdn_pf() & 1 != 0 { "gdn_lazy_scan_h16_pf_b" } else { "gdn_lazy_scan_k4_h16_b" } } else { "gdn_lazy_scan_k4_b" })?,
             gpost: f("gdn_post_b")?, gcommit2: f("gdn_commit2_b")?, ccommit2: f("gdn_conv_commit2_b")?,
             gcommit_all: f(if gdn_fp16 { "gdn_commit_all_h16_b" } else { "gdn_commit_all_b" })?, ccommit_all: f("gdn_conv_commit_all_b")?,
             gwy_prep: f("gdn_wy_prep_b")?,
@@ -887,7 +888,7 @@ impl Model {
             h_tkp: Pinned::new((vcap * 64 * 8).max(H2_MAXNL * H2_K * 8) + 64)?,
             h_h2y: Pinned::new(H2_MAXNL * H2_MAXNL * H2_K * 4 + 64)?,
             head2: env_bool("FERRITE_HEAD2", true),
-            h2_maxnl: env_usize("FERRITE_HEAD2_MAXNL", 31).min(H2_MAXNL),
+            h2_maxnl: env_usize("FERRITE_HEAD2_MAXNL", crate::tc::tiled_from() - 1).min(H2_MAXNL),
             h2_margin_g: std::env::var("FERRITE_HEAD2_MARGIN_G").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0),
             h2_margin_s: std::env::var("FERRITE_HEAD2_MARGIN_S").ok().and_then(|x| x.parse().ok()).unwrap_or(2.7),
             h2_rows: std::cell::Cell::new(0), h2_top: Default::default(), h2_stats: std::cell::Cell::new((0, 0, 0)),
@@ -1368,11 +1369,12 @@ impl Model {
         let bt = self.bat.as_ref().unwrap(); let (kb, s) = (&bt.k, &self.s);
         if bt.attn_tc {
             let abl = attn_abl();
-            if mm >= 32 && abl != 0 {
+            let dm = crate::tc::tiled_from() as u32; // split-K decode attention below this row count (apart/aml hold 32 rows)
+            if mm >= dm && abl != 0 {
                 launch2(&kb.attn_tc_direct_abl, (2, mm), 128, 0, s, &mut args![qo, kcp, vcp, qg, pp, ps, maxpos, selp, ncp, gt, abl])?;
             } else if mm >= 64 && attnx() & 1 != 0 {
                 launch2(&kb.attn_tc_direct_x2, (2, mm), 128, ATTN_X2_SMEM, s, &mut args![qo, kcp, vcp, qg, pp, ps, maxpos, selp, ncp, gt])?;
-            } else if mm >= 32 {
+            } else if mm >= dm {
                 launch2(&kb.attn_tc_direct, (2, mm), 128, 0, s, &mut args![qo, kcp, vcp, qg, pp, ps, maxpos, selp, ncp, gt])?;
             } else {
                 let (pa, ml) = (bt.b.apart.ptr, bt.b.aml.ptr);
@@ -1696,7 +1698,11 @@ impl Model {
                                 launch2(&kb.gdn_conv_par, ((SD / 256) as u32, mm), 256, 0, s, &mut args![pq, cs, cwp, ga, p_seg, nseg_i, curb, vf])?;
                             }
                         } else {
-                            launch2(&kb.gdn_conv, ((SD / 1024) as u32, ns), 256, 0, s, &mut args![pq, cs, cwp, ga, p_seg, curb, vf])?;
+                            if gdn_pf() & 2 != 0 {
+                                launch2(&kb.gdn_conv_pf, ((SD / 256) as u32, ns), 64, 0, s, &mut args![pq, cs, cwp, ga, p_seg, curb, vf])?;
+                            } else {
+                                launch2(&kb.gdn_conv, ((SD / 1024) as u32, ns), 256, 0, s, &mut args![pq, cs, cwp, ga, p_seg, curb, vf])?;
+                            }
                         }
                         let gsub = bt.prof.is_some() && std::env::var("FERRITE_GDN_SUBPROF").is_ok();
                         if gsub { self.mark("g_conv")?; }
@@ -3452,6 +3458,11 @@ pub fn prefill_hash(view: &str) -> R<()> {
 /// Largest single-segment pass whose QSA scoring stays on the fixed-grid FP8 scorer while a CUDA graph is captured
 /// (FERRITE_QSA_GRAPH_MAX, default 64; 16 = the old limit, larger passes then take the per-row FP32 selector).
 /// FERRITE_QSA_GRID: blocks of the decode-shape QSA scorer (grid-stride over compressed keys; any value gives the same scores)
+/// opt-dec2 FERRITE_GDN_PF bit mask (default 0): 1 = latency-trimmed lazy FP16 scan, 2 = latency-trimmed conv (both bit-identical)
+fn gdn_pf() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("FERRITE_GDN_PF", 0))
+}
 fn qsa_grid() -> u32 {
     static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_usize("FERRITE_QSA_GRID", 48).clamp(1, 4096) as u32)
@@ -3464,6 +3475,33 @@ fn qsa_tcx_gx() -> u32 {
 fn qsa_graph_max() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_usize("FERRITE_QSA_GRAPH_MAX", 64).min(64))
+}
+impl Model {
+    /// opt-dec2 FERRITE_SFF_TRACE: one extra traced pass of the bench shape; prints per-stage CTA-time stats of tc_sff
+    fn sff_trace(&mut self, ms: usize, one: bool, sps: usize, bpos: usize, pos: usize) -> R<()> {
+        let buf = DBuf::new(64 * 64 * 8 * 8)?; buf.zero()?;
+        { let bt = self.bat.as_ref().unwrap(); bt.tc.as_ref().unwrap().sff_trace_arm(buf.ptr)?; }
+        let rows: Vec<Row> = if one { (0..ms).map(|j| Row { slot: 0, tok: 1000 + (99 * 7 + j) as u32, pos: pos + j, logits: true }).collect() }
+            else { (0..ms).map(|i| Row { slot: i / sps, tok: 1000 + (i * 7 + 99) as u32, pos: bpos + 99 + i % sps, logits: true }).collect() };
+        self.forward_v(&rows, true)?;
+        crate::cuda::ctx_sync()?;
+        { let bt = self.bat.as_ref().unwrap(); bt.tc.as_ref().unwrap().sff_trace_arm(0)?; }
+        let v: Vec<u64> = buf.download(64 * 64 * 8)?;
+        let nl = (0..64).take_while(|&l| v[(l * 64) * 8 + 5] != 0).count();
+        let mut acc = [0f64; 8]; let mut accmax = [0f64; 8]; let mut n = 0f64;
+        for l in 0..nl {
+            let rec = |c: usize, k: usize| v[(l * 64 + c) * 8 + k] as f64;
+            let t0 = (0..48).map(|c| rec(c, 1)).fold(f64::MAX, f64::min); // first CTA past PDL wait
+            let tend = (0..48).map(|c| rec(c, 5)).fold(0.0, f64::max);
+            let mut row = [0f64; 8]; let mut rmax = [0f64; 8];
+            for c in 0..48 { for k in [1, 2, 3, 4, 5, 6] { let x = (rec(c, k) - t0) / 1e3; row[k] += x / 48.0; rmax[k] = rmax[k].max(x); } }
+            row[7] = (tend - t0) / 1e3;
+            for k in 0..8 { acc[k] += row[k]; accmax[k] += rmax[k]; } n += 1.0;
+        }
+        println!("sfftrace M={ms} launches={nl} (us after first PDL release; mean / max over CTAs): pdl {:.2}/{:.2} gu_first {:.2}/{:.2} gu_end {:.2}/{:.2} dn_dep {:.2}/{:.2} dn_first {:.2}/{:.2} end {:.2}/{:.2} span {:.2}",
+            acc[1] / n, accmax[1] / n, acc[2] / n, accmax[2] / n, acc[3] / n, accmax[3] / n, acc[6] / n, accmax[6] / n, acc[4] / n, accmax[4] / n, acc[5] / n, accmax[5] / n, acc[7] / n);
+        Ok(())
+    }
 }
 pub fn bench_pass(view: &str) -> R<()> {
     let mut m = Model::load(view)?;
@@ -3563,6 +3601,7 @@ pub fn bench_pass(view: &str) -> R<()> {
                 }
                 if step == 3 { m.prof_report(); }
                 if step >= 8 { let d = t.elapsed().as_secs_f64(); tsum += d; tv.push(d); }
+                if step == 9 && env_bool("FERRITE_SFF_TRACE", false) { m.sff_trace(ms, one, sps, bpos, pos)?; }
             }
             tv.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("dec{} M={ms:<2} pos={bpos}: {:.3} ms/pass (avg of {reps}) min {:.3} med {:.3}", if one { "1slot" } else { "" }, tsum * 1e3 / reps as f64, tv[0] * 1e3, tv[tv.len() / 2] * 1e3);
