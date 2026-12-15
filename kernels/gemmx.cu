@@ -321,12 +321,15 @@ __device__ __forceinline__ void gx_acc_to_smem(float* sY, const float (*acc)[4],
                 for (int j = 0; j < 2; j++) sY[((wc * CT + c) * 8 + 2 * t + j) * TN + (wr * WT + w) * 16 + g + 8 * h] = acc[w * CT + c][2 * h + j] * sc;
 }
 
+// abl bit 64: weight prologue issued before griddepcontrol.wait (FERRITE_GX_PDL_LATE)
+#define GX_ABL_PDL_LATE 64
 // L2 block order: CUDA hands out blocks in linear (x fastest) order. Walk GM = 8 token tiles (1024 tokens) across ALL
 // weight tiles before moving on, so the activation slab stays L2-resident even when the whole X does not fit (K = 4096/8192).
-__device__ __forceinline__ void gx_swizzle(int& mb, int& nb) {
+// gm_rt (FERRITE_GX_GM, abl bits 8..15) overrides the group height at run time; 0 = the old 8.
+__device__ __forceinline__ void gx_swizzle(int& mb, int& nb, int gm_rt = 0) {
     const int MB = gridDim.x, NB = gridDim.y;
     const int bid = (int)blockIdx.x + (int)blockIdx.y * MB;
-    constexpr int GM = 8;
+    const int GM = gm_rt > 0 ? gm_rt : 8;
     const int stride = GM * NB;
     const int grp = bid / stride;
     const int first_m = grp * GM;
@@ -345,7 +348,7 @@ __device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __
     constexpr int TN = G::TN, TM = G::TM, NT = G::NT;
     constexpr int KE = FL == 3 ? 128 : (FL == 1 ? 256 : 64);          // K elements per stage
     int mi = 0, bxm, byn;
-    gx_swizzle(bxm, byn);
+    gx_swizzle(bxm, byn, (abl >> 8) & 0xff);
     while (mi + 1 < a.nmat && byn >= a.m[mi + 1].b0) mi++;
     const GxMat& mm = a.m[mi];
     const uint8_t* __restrict__ W = mm.w; const uint8_t* __restrict__ Ws = mm.s;
@@ -398,8 +401,18 @@ __device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __
         }
         gx_commit();
     };
+    if (abl & GX_ABL_PDL_LATE) {
+        // FERRITE_GX_PDL_LATE: the weight rows of the prologue stages are static, so they are requested before the
+        // programmatic-dependent-launch wait; activations and scales (and the group commit) only after it.
 #pragma unroll
-    for (int i = 0; i < S - 1; i++) { if (i < nit) stage(i, i, -1); else gx_commit(); }
+        for (int i = 0; i < S - 1; i++) if (i < nit) { stage(i, i, 0); stage(i, i, 1); }
+        PDL_WAIT;
+#pragma unroll
+        for (int i = 0; i < S - 1; i++) { if (i < nit) { stage(i, i, 2); stage(i, i, 3); } else gx_commit(); }
+    } else {
+#pragma unroll
+        for (int i = 0; i < S - 1; i++) { if (i < nit) stage(i, i, -1); else gx_commit(); }
+    }
 #pragma unroll 1
     for (int it = 0; it < nit; it++) {
         gx_wait<S - 2>();
@@ -460,8 +473,8 @@ __device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __
     }
 }
 #define GXD(FL, NWR, NWC, CT, WT, S) extern "C" __global__ void __launch_bounds__(32 * NWR * NWC) gx_dense_f##FL##_r##NWR##_t##NWC##_c##CT##_w##WT##_s##S( \
-        const GxArgs a, const uint8_t* Xq, const uint8_t* Xs, int K, int M, int abl) { PDL_ENTRY extern __shared__ __align__(16) uint8_t gsm[]; \
-        gx_dense_impl<FL, NWR, NWC, CT, WT, S>(a, Xq, Xs, K, M, abl, gsm); }
+        const GxArgs a, const uint8_t* Xq, const uint8_t* Xs, int K, int M, int abl) { PDL_LAUNCH; if (!(abl & GX_ABL_PDL_LATE)) PDL_WAIT; \
+        extern __shared__ __align__(16) uint8_t gsm[]; gx_dense_impl<FL, NWR, NWC, CT, WT, S>(a, Xq, Xs, K, M, abl, gsm); }
 // (warp row groups, warp token groups, token fragments/warp, row fragments/warp):
 // 8x2x8x1 = 128 rows x 128 tokens / 512 threads; 4x2x8x2 = 128x128 / 256 (default); 8x1x8x1 = 128x64 / 256; 8x1x8x2 = 256x64 / 256
 GXD(3, 8, 2, 8, 1, 2) GXD(3, 4, 2, 8, 2, 2) GXD(3, 8, 1, 8, 1, 2) GXD(3, 8, 1, 8, 2, 2)

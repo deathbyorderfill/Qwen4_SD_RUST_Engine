@@ -2,14 +2,16 @@
 //! (both greedy and exact lossless rejection sampling for temperature > 0).
 use crate::dflash::{DraftTree, DF_TOPK, TREE_MAX};
 use crate::model::{Model, Row};
-use crate::server::{Engine, GenRequest, GenStats};
+use crate::server::{Engine, GenRequest, GenStats, ScoreOut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 enum Ev { Tok(u32), Done(GenStats), Err(String) }
-struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool>, t0: Instant }
+struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool>, t0: Instant,
+             /// Set for a prompt-scoring request (`Engine::score`): the result goes here instead of token events.
+             score_out: Option<Sender<Result<ScoreOut, String>>> }
 struct Seq {
     drafts: Vec<u32>,
     df_cands: Vec<[u32; DF_TOPK]>,
@@ -409,9 +411,9 @@ impl Engine for BatchEngine {
         let job = Job {
             r: GenRequest {
                 prompt: r.prompt.clone(), max_tokens: r.max_tokens, temperature: r.temperature,
-                stop_ids: r.stop_ids.clone(), top_p: r.top_p, top_k: r.top_k, seed: r.seed, think_end: r.think_end,
+                stop_ids: r.stop_ids.clone(), top_p: r.top_p, top_k: r.top_k, seed: r.seed, think_end: r.think_end, salt: r.salt,
             },
-            out: otx, cancel: cancel.clone(), t0: Instant::now(),
+            out: otx, cancel: cancel.clone(), t0: Instant::now(), score_out: None,
         };
         self.tx.lock().unwrap().send(job).map_err(|_| "engine stopped".to_string())?;
         let mut open = true;
@@ -424,6 +426,61 @@ impl Engine for BatchEngine {
             }
         }
     }
+    fn score(&self, r: &GenRequest) -> Result<ScoreOut, String> {
+        let (otx, _orx) = channel();
+        let (stx, srx) = channel();
+        let job = Job { r: r.clone(), out: otx, cancel: Arc::new(AtomicBool::new(false)), t0: Instant::now(), score_out: Some(stx) };
+        self.tx.lock().unwrap().send(job).map_err(|_| "engine stopped".to_string())?;
+        srx.recv().map_err(|_| "engine dropped the request".to_string())?
+    }
+}
+
+/// Prompt scoring on slot `si` (outside the batch schedule; other slots keep their state): prefill the prompt in passes of
+/// `mmax` rows exactly as the server's prefill does, score every row's final hidden state with the full-precision head, then
+/// decode `max_tokens` tokens one row per pass (no drafts), each with its exact log-probability.
+fn score_job(m: &mut Model, si: usize, r: &GenRequest, mmax: usize, maxpos: usize, cancel: &AtomicBool) -> Result<ScoreOut, Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let p = &r.prompt;
+    let n = p.len();
+    if n == 0 { return Err("empty prompt".into()); }
+    if n >= maxpos { return Err(format!("prompt of {n} tokens (limit {})", maxpos - 1).into()); }
+    let vcap = m.bat.as_ref().unwrap().vcap;
+    m.reset_slot(si)?;
+    let mut out = ScoreOut { prompt: Vec::with_capacity(n), ..Default::default() };
+    let mut cur = None;
+    let mut cur_row = 0usize;
+    for c0 in (0..n).step_by(mmax) {
+        let c1 = (c0 + mmax).min(n);
+        let rows: Vec<Row> = (c0..c1).map(|q| Row { slot: si, tok: p[q], pos: q, logits: false }).collect();
+        m.forward_v(&rows, false)?;
+        let tg: Vec<i32> = (c0..c1).map(|q| if q + 1 < n { p[q + 1] as i32 } else { -1 }).collect();
+        let sc = m.score_rows(0, &tg)?;
+        for (i, x) in sc.into_iter().enumerate() {
+            if c0 + i + 1 < n { out.prompt.push((x.lp, x.top, x.top_lp)); } else { cur = Some(x); cur_row = i % vcap; }
+        }
+    }
+    out.prefill_s = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    let budget = r.max_tokens.min(maxpos - n - 1);
+    let mut rng = r.seed.unwrap_or(0x9E3779B97F4A7C15 ^ (t0.elapsed().as_nanos() as u64)) | 1;
+    let mut cur = cur.unwrap();
+    out.finish = "length";
+    while out.gen.len() < budget {
+        let (tok, lp) = if r.temperature <= 1e-5 { (cur.top, cur.top_lp) } else {
+            let lg = m.score_logits(cur_row)?;
+            let t = sample(&lg, r.temperature, r.top_k, r.top_p, &mut rng);
+            (t, lg[t as usize] - cur.lse)
+        };
+        out.gen.push((tok, lp, cur.top, cur.top_lp));
+        if r.stop_ids.contains(&tok) { out.finish = "stop"; break; }
+        if out.gen.len() >= budget || cancel.load(Ordering::Relaxed) { break; }
+        let pos = n + out.gen.len() - 1;
+        m.forward_v(&[Row { slot: si, tok, pos, logits: false }], false)?;
+        cur = m.score_rows(0, &[-1])?[0];
+        cur_row = 0;
+    }
+    out.decode_s = t1.elapsed().as_secs_f64();
+    Ok(out)
 }
 
 fn xorshift(s: &mut u64) -> u64 { let mut x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; *s = x; x }
@@ -676,6 +733,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let prefix = std::env::var("FERRITE_PREFIX").map(|v| v != "0").unwrap_or(true);
     let verify = spec || prefix;
     let mut cached: Vec<Option<Vec<u32>>> = vec![None; nslot];
+    let mut cached_salt: Vec<u64> = vec![0; nslot];
     let mut used = vec![0u64; nslot]; let mut tick = 0u64; let (mut nhit, mut nhit_tok) = (0u64, 0u64);
     eprintln!("ferrite: prefix cache {}", if prefix { "on" } else { "off" });
     let mut queue: std::collections::VecDeque<Job> = Default::default();
@@ -702,6 +760,11 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let mut ldump = std::env::var("FERRITE_LOOP_DUMP").ok().and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
     let mut lp = [0.0f64; 6]; let mut lpn = 0u64; let mut lprows = 0u64; let mut lpld = [0u64; 3];
     let mut npass = 0u64; let mut nrows = 0u64; let mut nemit = 0u64; let mut tpass = 0.0f64; let mut tlog = Instant::now();
+    // FERRITE_SCHED_ALT=1: while prompts are pending and streams decode, alternate prompt-only passes (up to FERRITE_ALT_CHUNK
+    // rows, default MMAX; no decode rows, so no verify-mode prompt rows and no VCAP cap) with decode-only passes (graphable).
+    let sched_alt = env_usize("FERRITE_SCHED_ALT", 0) != 0;
+    let alt_chunk = env_usize("FERRITE_ALT_CHUNK", mmax).clamp(64, mmax);
+    let mut alt_pre_turn = true;
     loop {
         if slots.iter().all(|s| s.is_none()) && queue.is_empty() {
             match rx.recv() { Ok(j) => queue.push_back(j), Err(_) => return Ok(()) }
@@ -709,6 +772,14 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
         while let Ok(j) = rx.try_recv() { queue.push_back(j); }
         while slots.iter().any(|s| s.is_none()) {
             let Some(job) = queue.pop_front() else { break };
+            if let Some(so) = &job.score_out {
+                let si = (0..nslot).filter(|&i| slots[i].is_none()).min_by_key(|&i| used[i]).unwrap();
+                tick += 1; used[si] = tick;
+                cached[si] = None;
+                let r = score_job(m, si, &job.r, mmax, maxpos, &job.cancel).map_err(|e| e.to_string());
+                let _ = so.send(r);
+                continue;
+            }
             if job.r.prompt.is_empty() || job.r.prompt.len() >= maxpos {
                 let _ = job.out.send(Ev::Err(format!("prompt of {} tokens (limit {})", job.r.prompt.len(), maxpos - 1)));
                 continue;
@@ -719,7 +790,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                 for si in 0..nslot {
                     if slots[si].is_some() { continue; }
                     if let Some(c) = &cached[si] {
-                        if c.len() >= 16 && c.len() < p.len() && &p[..c.len()] == &c[..] && best.map(|b| c.len() > b.1).unwrap_or(true) {
+                        if c.len() >= 16 && c.len() < p.len() && cached_salt[si] == job.r.salt && &p[..c.len()] == &c[..] && best.map(|b| c.len() > b.1).unwrap_or(true) {
                             best = Some((si, c.len()));
                         }
                     }
@@ -990,7 +1061,10 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
         // Clear stale draft_tree if we are falling back to batched linear pass
         for s in slots.iter_mut().flatten() { s.draft_tree = None; }
         let kcap = if spec && live_dec > 0 { spec_k.min((spec_rows / live_dec).saturating_sub(1)) } else { 0 };
+        let alt_now = sched_alt && live_dec > 0 && has_pre;
+        let (alt_skip_dec, alt_skip_pre) = if alt_now { alt_pre_turn = !alt_pre_turn; (!alt_pre_turn, alt_pre_turn) } else { (false, false) };
         for si in 0..nslot {
+            if alt_skip_dec { break; }
             if let Some(q) = &slots[si] {
                 if q.next >= q.job.r.prompt.len() {
                     let room = q.job.r.max_tokens.saturating_sub(q.ngen + 1).min(maxpos.saturating_sub(q.pos + 2));
@@ -1024,10 +1098,10 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
         }
         let vcap = m.bat.as_ref().unwrap().vcap;
         let has_dec = plan.iter().any(|p| p.2);
-        let row_lim = if has_dec { vcap } else { mmax };
+        let row_lim = if has_dec { vcap } else if alt_now { alt_chunk } else { mmax };
         let mut prompt_segs: Vec<(usize, usize, bool)> = vec![];
         let mut pseg_b0: Vec<usize> = vec![];
-        let mut order: Vec<usize> = (0..nslot).filter(|&si| slots[si].as_ref().map(|q| q.next < q.job.r.prompt.len()).unwrap_or(false)).collect();
+        let mut order: Vec<usize> = (0..nslot).filter(|&si| !alt_skip_pre && slots[si].as_ref().map(|q| q.next < q.job.r.prompt.len()).unwrap_or(false)).collect();
         order.sort_by_key(|&si| slots[si].as_ref().unwrap().job.t0);
         for si in order {
             let eff_lim = if prefix && prompt_segs.iter().any(|p| p.2) { vcap } else { row_lim };
@@ -1307,6 +1381,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     m.snapshot_slot(si, true)?;
                     let pr = match &slots[si] { Some(q) => q.job.r.prompt.clone(), None => vec![] };
                     cached[si] = if pr.len() > 1 { Some(pr[..pr.len() - 1].to_vec()) } else { None };
+                    cached_salt[si] = slots[si].as_ref().map(|q| q.job.r.salt).unwrap_or(0);
                 }
                 m.commit_rows(&fin)?;
             }
