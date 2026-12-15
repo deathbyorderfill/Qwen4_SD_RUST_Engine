@@ -256,6 +256,7 @@ fn main() {
         "test-prefilldet" => model::test_prefilldet(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
         "test-rowdep" => model::test_rowdep(&view, a.get(2).map(|s| s.as_str()).unwrap_or("bench/sglang_oracle.json")),
         "bench-pass" => model::bench_pass(&view),
+        "score-check" => model::score_check(&view, a.get(2).map(|s| s.as_str())),
         "prefill-hash" => model::prefill_hash(&view),
         "dump-moe-cal" => model::dump_moe_cal(&view, a.get(2).map(|s| s.as_str()).unwrap_or(""), a.get(3).map(|s| s.as_str()).unwrap_or("")),
         "test-tools" => tools::selftest(),

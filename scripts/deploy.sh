@@ -6,6 +6,7 @@
 #   ./scripts/deploy.sh darkfrost         # DGX Spark + Dark-Frost-35B-NVFP4       (strict FERRITE_MOE_MODE=nvfp4)
 #   ./scripts/deploy.sh base              # DGX Spark + Qwen4-35B-A3B-NVFP4        (strict FERRITE_MOE_MODE=nvfp4; alias: nvfp4)
 #   ./scripts/deploy.sh nvfp2-spark       # DGX Spark + Qwen4-35B-A3B-H32-SF4D64   (strict FERRITE_MOE_MODE=nvfp2; alias: nvfp2)
+#   ./scripts/deploy.sh nvfp2-spark-fast  # same model + 2026-12-14 opt-in switches (MXFP8 dense, SFP/PMQ kernels, alt scheduler)
 #
 # RTX 5090 (sm_120a, 32 GiB GDDR7, PLE in Host RAM via FERRITE_PLE_GPU=0):
 #   ./scripts/deploy.sh nvfp2-5090        # RTX 5090 + Qwen4-35B-A3B-H32-SF4D64    (4x128k slots, ~26.5 GiB VRAM; alias: 5090)
@@ -42,6 +43,23 @@ case "$PRESET" in
         FERRITE_MODEL="${FERRITE_MODEL:-$(find_model_dir Qwen4-35B-A3B-NVFP4)}"
         FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp4}"
         export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
+        ;;
+    nvfp2-spark-fast|sf4d-fast)
+        # DGX Spark + H32-SF4D64 with the 2026-12-14 opt-in switches (see docs/SF4D_COMBINED_2026-12-14.md):
+        # MXFP8 dense (NVFP4 dense off), streaming SF4D64 decode + pipelined prefill experts, warp-sub 16, alternating scheduler.
+        if [[ -z "${FERRITE_MODEL:-}" ]]; then
+            FERRITE_MODEL="$(find_model_dir Qwen4-35B-A3B-H32-SF4D64)"
+        fi
+        FERRITE_MOE_MODE="${FERRITE_MOE_MODE:-nvfp2}"
+        export FERRITE_PLE_GPU="${FERRITE_PLE_GPU:-1}"
+        export FERRITE_FP4_OUT="${FERRITE_FP4_OUT:-0}" FERRITE_FP4_Z="${FERRITE_FP4_Z:-0}" FERRITE_SHARED_FP4="${FERRITE_SHARED_FP4:-0}"
+        export FERRITE_SF4D_P="${FERRITE_SF4D_P:-1}" FERRITE_PMOE_P="${FERRITE_PMOE_P:-1}"
+        export FERRITE_WARP_SUB="${FERRITE_WARP_SUB:-16}" FERRITE_SCHED_ALT="${FERRITE_SCHED_ALT:-1}"
+        # 2026-12-14 round 2 (docs/SF4D_COMBINED_2026-12-14.md): decode L2 prefetch / attention prefetch / fused experts,
+        # prefill HC-down + GDN + QSA tweaks (all bit-identical), C4 scheduler switches.
+        export FERRITE_PF="${FERRITE_PF:-1}" FERRITE_ATTN_PF="${FERRITE_ATTN_PF:-1}" FERRITE_SFF="${FERRITE_SFF:-1}"
+        export FERRITE_HCDN2="${FERRITE_HCDN2:-5}" FERRITE_GDN_FAST="${FERRITE_GDN_FAST:-511}" FERRITE_QSA_XR="${FERRITE_QSA_XR:-1}" FERRITE_QSA_KEYS_MIB="${FERRITE_QSA_KEYS_MIB:-16}"
+        export FERRITE_DF_SURV_TAU="${FERRITE_DF_SURV_TAU:-0.3}" FERRITE_DF_MIN_KEEP="${FERRITE_DF_MIN_KEEP:-2}" FERRITE_ALT_TAIL1="${FERRITE_ALT_TAIL1:-1}" FERRITE_ALT_GAP_MS="${FERRITE_ALT_GAP_MS:-1700}"
         ;;
     nvfp2|nvfp2-spark|sf4d|sf4d-spark|fp2)
         if [[ -z "${FERRITE_MODEL:-}" ]]; then
@@ -105,7 +123,7 @@ case "$PRESET" in
         exit 0
         ;;
     *)
-        echo "Usage: $0 [darkfrost|base|nvfp2-spark|nvfp2-5090|base-5090|darkfrost-5090]" >&2
+        echo "Usage: $0 [darkfrost|base|nvfp2-spark|nvfp2-spark-fast|nvfp2-5090|base-5090|darkfrost-5090]" >&2
         exit 1
         ;;
 esac

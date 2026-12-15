@@ -31,6 +31,7 @@ extern "C" {
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
     fn cuModuleLoadData(m: *mut CUmodule, image: *const c_void) -> CUresult;
     fn cuModuleGetFunction(f: *mut CUfunction, m: CUmodule, name: *const c_char) -> CUresult;
+    fn cuModuleGetGlobal_v2(d: *mut CUdeviceptr, bytes: *mut usize, m: CUmodule, name: *const c_char) -> CUresult;
     fn cuFuncSetAttribute(f: CUfunction, attr: c_int, v: c_int) -> CUresult;
     fn cuMemAlloc_v2(p: *mut CUdeviceptr, bytes: usize) -> CUresult;
     fn cuMemFree_v2(p: CUdeviceptr) -> CUresult;
@@ -49,6 +50,7 @@ extern "C" {
     fn cuLaunchKernel(f: CUfunction, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
                       smem: c_uint, s: CUstream, params: *mut *mut c_void, extra: *mut *mut c_void) -> CUresult;
     fn cuStreamCreate(s: *mut CUstream, flags: c_uint) -> CUresult;
+    fn cuStreamCreateWithPriority(s: *mut CUstream, flags: c_uint, prio: i32) -> CUresult;
     fn cuLaunchKernelEx(cfg: *const LaunchConfig, f: CUfunction, params: *mut *mut c_void, extra: *mut *mut c_void) -> CUresult;
     fn cuStreamBeginCapture_v2(s: CUstream, mode: c_int) -> CUresult;
     fn cuStreamEndCapture(s: CUstream, g: *mut CUgraph) -> CUresult;
@@ -59,6 +61,7 @@ extern "C" {
     fn cuEventCreate(e: *mut CUevent, flags: c_uint) -> CUresult;
     fn cuEventRecord(e: CUevent, s: CUstream) -> CUresult;
     fn cuEventSynchronize(e: CUevent) -> CUresult;
+    fn cuStreamWaitEvent(s: CUstream, e: CUevent, flags: c_uint) -> CUresult;
     fn cuEventElapsedTime(ms: *mut f32, a: CUevent, b: CUevent) -> CUresult;
     fn cuGetErrorName(r: CUresult, s: *mut *const c_char) -> CUresult;
     fn cuGetErrorString(r: CUresult, s: *mut *const c_char) -> CUresult;
@@ -218,6 +221,15 @@ impl Module {
         unsafe { ck(cuModuleLoadData(&mut m, image.as_ptr() as *const c_void), "cuModuleLoadData")? };
         Ok(Module { m })
     }
+    /// write a 4-byte __device__ variable of this module (synchronous)
+    pub fn set_global_i32(&self, name: &str, v: i32) -> Result<()> {
+        let c = CString::new(name).unwrap();
+        let (mut d, mut n) = (0 as CUdeviceptr, 0usize);
+        unsafe {
+            ck(cuModuleGetGlobal_v2(&mut d, &mut n, self.m, c.as_ptr()), &format!("cuModuleGetGlobal({name})"))?;
+            ck(cuMemcpyHtoD_v2(d, &v as *const i32 as *const c_void, 4), "cuMemcpyHtoD")
+        }
+    }
     pub fn func(&self, name: &str) -> Result<Func> {
         let c = CString::new(name).unwrap();
         let mut f = std::ptr::null_mut();
@@ -278,6 +290,8 @@ pub fn zero_async(dst: u64, n: usize, s: &Stream) -> Result<()> {
 impl Stream {
     pub fn null() -> Stream { Stream { s: std::ptr::null_mut() } }
     pub fn new() -> Result<Stream> { let mut s = std::ptr::null_mut(); unsafe { ck(cuStreamCreate(&mut s, 1), "cuStreamCreate")? }; Ok(Stream { s }) }
+    /// non-blocking stream with a scheduling priority (lower = more urgent)
+    pub fn with_priority(p: i32) -> Result<Stream> { let mut s = std::ptr::null_mut(); unsafe { ck(cuStreamCreateWithPriority(&mut s, 1, p), "cuStreamCreateWithPriority")? }; Ok(Stream { s }) }
     pub fn sync(&self) -> Result<()> { unsafe { ck(cuStreamSynchronize(self.s), "cuStreamSynchronize") } }
     /// Pin a device memory range in GB10's persisting L2 cache (CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1).
     pub fn set_l2_window(&self, base_ptr: u64, num_bytes: usize, hit_ratio: f32) -> Result<()> {
@@ -295,6 +309,10 @@ pub struct Event { pub e: CUevent }
 impl Event {
     pub fn new() -> Result<Event> { let mut e = std::ptr::null_mut(); unsafe { ck(cuEventCreate(&mut e, 0), "cuEventCreate")? }; Ok(Event { e }) }
     pub fn record(&self, s: &Stream) -> Result<()> { unsafe { ck(cuEventRecord(self.e, s.s), "cuEventRecord") } }
+    /// event without timing (cheap cross-stream ordering)
+    pub fn new_sync() -> Result<Event> { let mut e = std::ptr::null_mut(); unsafe { ck(cuEventCreate(&mut e, 2), "cuEventCreate")? }; Ok(Event { e }) }
+    /// make stream `s` wait for this event
+    pub fn wait_on(&self, s: &Stream) -> Result<()> { unsafe { ck(cuStreamWaitEvent(s.s, self.e, 0), "cuStreamWaitEvent") } }
     pub fn sync(&self) -> Result<()> { unsafe { ck(cuEventSynchronize(self.e), "cuEventSynchronize") } }
     pub fn elapsed_ms(&self, start: &Event) -> Result<f32> {
         let mut ms = 0.0; unsafe { ck(cuEventElapsedTime(&mut ms, start.e, self.e), "cuEventElapsedTime")? }; Ok(ms)
