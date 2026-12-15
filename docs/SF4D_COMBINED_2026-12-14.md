@@ -64,3 +64,54 @@ Decode expert kernels read at 189 GB/s (M=1) and 217–225 GB/s (M≥4), against
 - Rare boot-to-boot numeric drift (about 2 in 14 boots). Pre-existing, cause unknown.
 - `<|im_end|>` appears as text with `ignore_eos`.
 - Scoring requests block other streams for about 6 s per 32K tokens.
+
+## Round 2 (same day): decode bandwidth, prefill, C4
+
+All added to the `nvfp2-spark-fast` preset. All are default off in the binary.
+
+Gates with every switch on:
+- rowseq: PASS.
+- prefilldet: 0 layers differ.
+- q4-oracle: 618/708, with every hashall identical to round 1.
+
+The kernel switches are bit-identical. The C4 scheduler switches change multi-stream text only. Single-stream greedy text is unchanged.
+
+| Switch | What | Measured |
+|---|---|---|
+| `FERRITE_PF=1` | small-batch dense GEMVs (mix_out, hcr_down, shared down) prefetch their weight slab into L2 before the PDL wait | about −0.5 ms/pass |
+| `FERRITE_ATTN_PF=1` | decode attention `attn_tc_pf_b` loads the next K/V tile into registers | about −0.4 ms at pos ≥ 2000 |
+| `FERRITE_SFF=1` | `tc_sff_nt*`: expert gate/up + down in one persistent launch; down units start when their entry's 16 gate/up units finish | about −0.15 ms at M=1 |
+| `FERRITE_HCDN2=5` | prefill HC-down with register-prefetched h (≤1024-row strips) | about +0.6 % prefill |
+| `FERRITE_GDN_FAST=511` | GDN WY prep loads all activation words up front | about −2 ms per 2048-row pass |
+| `FERRITE_QSA_XR=1` | QSA scorer keeps query fragments in registers | −22 % scorer time |
+| `FERRITE_QSA_KEYS_MIB=16` | shrinks the QSA sub-batch so its keys stay in L2 | QSA top-k at 245K: 26.5 → 8.0 ms |
+| `FERRITE_ALT_TAIL1=1` | a prompt's last row joins the next decode pass | prefill phase about −0.15 s in C4 |
+| `FERRITE_ALT_GAP_MS=1700` | skips decode turns during prefill within the visible-gap budget | C4 longest gap 0.72 → about 1.4 s |
+| `FERRITE_DF_SURV_TAU=0.3` + `FERRITE_DF_MIN_KEEP=2` | cut unlikely drafts in multi-stream rounds (about 26 → 18 rows per pass) | C4 tail about −0.45 s |
+
+Measurement-only switches: `FERRITE_SCHED_TRACE=<file>`, `FERRITE_SUBPROF=1`, `FERRITE_BENCH_DEC=1,6,..`, `FERRITE_BENCH_1SLOT=1`, `FERRITE_BENCH_SPS=k`.
+
+Real decode (accept.py, 2 interleaved runs each; token counts identical):
+
+| Workload | Off | On |
+|---|---|---|
+| code | 235.5 tok/s | 248.5 tok/s |
+| prose | 130.5 tok/s | 139.7 tok/s |
+| structured | 313 tok/s | 341.6 tok/s |
+
+C4 (fixed salt): 18.6 → 17.7 s. Prefill: +1–2 % from 8K to 262K.
+
+Decode bytes ledger (single slot, pos 2000; ceiling about 248 GB/s measured):
+- M=1: pass is 85 % of the ideal bytes/bandwidth time (11.80 ms vs 10.08 ms).
+- M=6: 81 % (15.45 vs 12.51 ms).
+- Remaining gaps:
+  - M=6 expert streaming (about 80 %);
+  - attention (37–45 %);
+  - about 1.8 ms of latency-bound small kernels.
+- At 32 rows the whole pass switches to the large-batch kernels: 30.3 ms at M=31 against 38.9 ms at M=32. Keep verify passes at ≤ 31 rows.
+
+Prefill is not idle anywhere: the profiled stage sum equals wall time. A large prefill gain needs rewrites:
+1. Fuse the MoE combine and write-back into the expert down kernel (about 35 ms of 334 at M=2048).
+2. Rewrite the GDN WY prep (about 20 ms).
+3. HC-down with a deterministic split-K (about 10–12 ms; not bit-identical).
+4. Fuse the QSA top-k threshold into the scorer.

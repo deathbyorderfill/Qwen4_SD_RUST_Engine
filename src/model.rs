@@ -153,6 +153,10 @@ pub struct Model {
     _lm20_bufs: Vec<DBuf>,
     use_h16: bool,
     s: Stream,
+    /// FERRITE_HC_OVL (opt-pre): side stream + events for the strip read chains (HC down/act/up of strip i on s2 while
+    /// the write-back of strip i+1 runs on s)
+    s2: Stream,
+    ovl_ev: Vec<cuda::Event>,
     layers: Vec<Layer>,
     ple: Ple,
     embed: u64,
@@ -202,8 +206,8 @@ struct Kb {
     gdn_conv: Func, gdn_conv_par: Func, gdn_head: Func, gdn_ba_mma: Func, conv_commit: Func, gdn_commit: Func,
     gpre: Func, gscan: Func, gscan_w32: Func, gscan_k4: Func, gscan_lazy_k4: Func, gpost: Func, gcommit2: Func, ccommit2: Func, gcommit_all: Func, ccommit_all: Func,
     gwy_prep: Func, gwy_recur: Func, gwy_prep_f: Func, gwy_recur_f: Func, gpre_gb_f: Func, gdn_conv_par_f: Func, gwy_combo_f: Func,
-    attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_direct: Func, attn_tc_direct_x2: Func, attn_tc_direct_abl: Func, attn_tc_fa8: Func, attn_tc_fa8_seg: Func, attn_tc_qsa_union16: Func, attn_tc_qsa_union8: Func, attn_tc_qsa_union4: Func, attn_comb: Func,
-    qprep: Func, qpool: Func, qsel: Func, qscore_tc: Func, qscore_tc_x: Func, qscore_graph: Func, qtopk: Func, qtopk256: Func,
+    attn_prep: Func, attn: Func, attn_tc: Func, attn_tc_direct: Func, attn_tc_direct_x2: Func, attn_tc_direct_abl: Func, attn_tc_fa8: Func, attn_tc_fa8_seg: Func, attn_tc_qsa_union16: Func, attn_tc_qsa_union8: Func, attn_tc_qsa_union8p: Func, attn_tc_qsa_union4: Func, attn_comb: Func,
+    qprep: Func, qpool: Func, qsel: Func, qscore_tc: Func, qscore_tc_x: Func, qscore_tc_xu: Func, qscore_tc_xr: Func, qscore_graph: Func, qtopk: Func, qtopk256: Func,
     ple_apply_tree: Func, ple_commit_tree: Func, gdn_conv_tree: Func, gdn_treewy: Func, gdn_commit_tree_all: Func, gdn_conv_commit_tree_all: Func,
     attn_prep_tree: Func, attn_tc_tree: Func, attn_kv_compact_tree: Func, qsa_prep_tree: Func,
     topk: Func, topk_h16: Func, topk_h32: Func, sgate_dot: Func, router_gate_mma: Func, swiglu: Func, swiglu_h16: Func, swiglu_h32: Func, shared_swiglu: Func, ple: Func, ple_commit: Func, pleg: Func,
@@ -687,15 +691,17 @@ impl Model {
             vl.extend(b + 1..layers.len());
             eprintln!("ferrite: LOOPED core layers {a}..={b} x{passes} (gate1 {loop_gate1}, alpha {loop_alpha}) -> {} virtual layers", vl.len());
         }
-        Ok(Model { _d: d, view: v, _w: w, _lm20_bufs: lm20_bufs, use_h16, s, layers, ple, embed, fin, lm_head, lm_head_fp4, lm_head_q2, head_margin, inv_freq, bat: None, mtp, dflash: None, vl, loop_marks, loop_alpha, score: None })
+        let s2 = Stream::with_priority(-(env_usize("FERRITE_HC_OVL_PRIO", 0) as i32))?;
+        let ovl_ev = (0..17).map(|_| cuda::Event::new_sync()).collect::<Result<Vec<_>, _>>()?;
+        Ok(Model { _d: d, view: v, _w: w, _lm20_bufs: lm20_bufs, use_h16, s, s2, ovl_ev, layers, ple, embed, fin, lm_head, lm_head_fp4, lm_head_q2, head_margin, inv_freq, bat: None, mtp, dflash: None, vl, loop_marks, loop_alpha, score: None })
     }
 
     pub fn enable_batch(&mut self, nslot: usize, maxpos: usize, mmax: usize) -> R<()> {
         let m = Module::load(cuda::cubin("fwdb"))?;
         let f = |n: &str| -> R<Func> {
             let f = m.func(n)?;
-            if n.contains("gemm") || n == "gdn_head_b" || n == "ple_apply_b" || n == "ple_apply_tree_b" || n == "router_gate_mma_b" || n == "attn_tc_qsa_union16" || n == "attn_tc_qsa_union8" || n == "attn_tc_qsa_union4" || n == "attn_tc_fa8" || n == "attn_tc_fa8_seg" || n == "qsa_score_tc_x" {
-                f.set_max_dyn_smem(if n.contains("gemm") { 96 * 1024 } else if n == "attn_tc_qsa_union16" || n == "router_gate_mma_b" { 84 * 1024 } else if n == "attn_tc_qsa_union8" { 92 * 1024 } else if n == "qsa_score_tc_x" { 49152 } else { 66 * 1024 })?;
+            if n.contains("gemm") || n == "gdn_head_b" || n == "ple_apply_b" || n == "ple_apply_tree_b" || n == "router_gate_mma_b" || n == "attn_tc_qsa_union16" || n == "attn_tc_qsa_union8" || n == "attn_tc_qsa_union8p" || n == "attn_tc_qsa_union4" || n == "attn_tc_fa8" || n == "attn_tc_fa8_seg" || n == "qsa_score_tc_x" || n == "qsa_score_tc_xu" || n == "qsa_score_tc_xr" {
+                f.set_max_dyn_smem(if n.contains("gemm") { 96 * 1024 } else if n == "attn_tc_qsa_union16" || n == "router_gate_mma_b" { 84 * 1024 } else if n == "attn_tc_qsa_union8" || n == "attn_tc_qsa_union8p" { 92 * 1024 } else if n == "qsa_score_tc_x" || n == "qsa_score_tc_xu" || n == "qsa_score_tc_xr" { 49152 } else { 66 * 1024 })?;
             } else if n.starts_with("gdn_wy_") {
                 f.set_max_dyn_smem(48 * 1024)?;
             }
@@ -724,8 +730,8 @@ impl Model {
             gwy_recur_f: f(if gdn_fp16 { "gdn_wy_recur_f_h16" } else { "gdn_wy_recur_f" })?,
             gpre_gb_f: f("gdn_pre_gb_f")?, gdn_conv_par_f: f("gdn_conv_par_f")?,
             gwy_combo_f: f(if gdn_fp16 { "gdn_wy_combo_f_h16" } else { "gdn_wy_combo_f" })?,
-            attn_prep: f("attn_prep_b")?, attn: f("attn_b")?, attn_tc: f("attn_tc_b")?, attn_tc_direct: f("attn_tc_direct_b")?, attn_tc_direct_x2: f("attn_tc_direct_x2")?, attn_tc_direct_abl: f("attn_tc_direct_abl")?, attn_tc_fa8: f("attn_tc_fa8")?, attn_tc_fa8_seg: f("attn_tc_fa8_seg")?, attn_tc_qsa_union16: f("attn_tc_qsa_union16")?, attn_tc_qsa_union8: f("attn_tc_qsa_union8")?, attn_tc_qsa_union4: f("attn_tc_qsa_union4")?, attn_comb: f("attn_tc_combine_b")?,
-            qprep: f("qsa_prep_b")?, qpool: f("qsa_pool_b")?, qsel: f("qsa_select_b")?, qscore_tc: f("qsa_score_tc_b")?, qscore_tc_x: f("qsa_score_tc_x")?, qscore_graph: f("qsa_score_graph_b")?, qtopk: f("qsa_topk512_b")?, qtopk256: f("qsa_topk512_256_b")?,
+            attn_prep: f("attn_prep_b")?, attn: f("attn_b")?, attn_tc: f(if env_bool("FERRITE_ATTN_PF", false) { "attn_tc_pf_b" } else { "attn_tc_b" })?, attn_tc_direct: f("attn_tc_direct_b")?, attn_tc_direct_x2: f("attn_tc_direct_x2")?, attn_tc_direct_abl: f("attn_tc_direct_abl")?, attn_tc_fa8: f("attn_tc_fa8")?, attn_tc_fa8_seg: f("attn_tc_fa8_seg")?, attn_tc_qsa_union16: f("attn_tc_qsa_union16")?, attn_tc_qsa_union8: f("attn_tc_qsa_union8")?, attn_tc_qsa_union8p: f("attn_tc_qsa_union8p")?, attn_tc_qsa_union4: f("attn_tc_qsa_union4")?, attn_comb: f("attn_tc_combine_b")?,
+            qprep: f("qsa_prep_b")?, qpool: f("qsa_pool_b")?, qsel: f("qsa_select_b")?, qscore_tc: f("qsa_score_tc_b")?, qscore_tc_x: f("qsa_score_tc_x")?, qscore_tc_xu: f("qsa_score_tc_xu")?, qscore_tc_xr: f("qsa_score_tc_xr")?, qscore_graph: f("qsa_score_graph_b")?, qtopk: f("qsa_topk512_b")?, qtopk256: f("qsa_topk512_256_b")?,
             ple_apply_tree: f("ple_apply_tree_b")?, ple_commit_tree: f("ple_commit_tree_b")?, gdn_conv_tree: f("gdn_conv_tree_b")?,
             gdn_treewy: f(if gdn_fp16 { "gdn_treewy_h16_b" } else { "gdn_treewy_b" })?,
             gdn_commit_tree_all: f(if gdn_fp16 { "gdn_commit_tree_all_h16_b" } else { "gdn_commit_tree_all_b" })?, gdn_conv_commit_tree_all: f("gdn_conv_commit_tree_all_b")?,
@@ -1073,6 +1079,8 @@ impl Model {
         p.0 = Instant::now();
         Ok(())
     }
+    /// FERRITE_SUBPROF=1 (with FERRITE_PROF=1): extra marks inside the HC strip / mix_wb stages (measurement only)
+    fn smark(&self, name: &'static str) -> R<()> { if subprof() { self.mark(name) } else { Ok(()) } }
     pub fn prof_report(&self) -> Option<String> {
         let p = self.bat.as_ref()?.prof.as_ref()?;
         let mut p = p.borrow_mut();
@@ -1256,7 +1264,8 @@ impl Model {
         let ns: i32 = if !is_moe { 0 } else if moe_acc < 0 { moe_acc } else { MOE_NSLOTS as i32 };
         let (nw, inj_w) = (hc.norm, hc.inject);
         let strip = if strip == 0 { m } else { strip };
-        for r0 in (0..m).step_by(strip) {
+        let ovl = hc_ovl() & 1 != 0 && m > strip && (m + strip - 1) / strip < self.ovl_ev.len();
+        for (si, r0) in (0..m).step_by(strip).enumerate() {
             let ms = (m - r0).min(strip);
             let h_p = b.h.ptr + (r0 * SD * 2) as u64;
             let rv_p = b.rinv.ptr + (r0 * 16) as u64;
@@ -1277,11 +1286,16 @@ impl Model {
                 let (nul, z0) = (0u64, 0i32);
                 launch(&bt.k.hc_wb_rinv_v4, ms as u32, 256, 0, &self.s, &mut args![h_p, br_p, nul, nul, z0, pinj_p, nul, nul, nw, rv_p, inj_w, ninj_p])?;
             }
-            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, &self.s)?;
+            let rs = if ovl { self.ovl_ev[si].record(&self.s)?; self.ovl_ev[si].wait_on(&self.s2)?; &self.s2 } else { self.smark("s_wb")?; &self.s };
+            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, rs)?;
+            if !ovl { self.smark("s_down")?; }
             let xs_p = a256_p + (ms * HC_R) as u64;
-            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, &self.s, &mut args![dn_p, a256_p, xs_p])?;
-            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, &self.s)?;
+            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, rs, &mut args![dn_p, a256_p, xs_p])?;
+            if !ovl { self.smark("s_act")?; }
+            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, rs)?;
+            if !ovl { self.smark("s_up")?; }
         }
+        if ovl { let e = &self.ovl_ev[16]; e.record(&self.s2)?; e.wait_on(&self.s)?; }
         Ok(())
     }
     /// Fused mix_out + HC writeback + L2-resident HC read (eliminates branch DRAM round-trip + 40 wb_branch launches!)
@@ -1296,13 +1310,16 @@ impl Model {
         } else {
             tc.gx.pack_mx8(x_ptr, k_dim, k_dim, m, 0, &self.s)?
         };
+        self.smark("m_pack")?;
         let fused_strip = env_bool("FERRITE_MIX_WB_STRIP", false);
         if !fused_strip {
             tc.gx.dense_mix_wb(fl, mo.w, mo.sc, mo.ws2, xq_all, xs_all, k_dim, m, b.h.ptr, prev_inj, nw, inj_w, b.rinv.ptr, next_inj_out, &self.s)?;
+            self.smark("m_gemmwb")?;
         }
         let strip = if strip == 0 { m } else { strip };
+        let ovl = fused_strip && hc_ovl() & 2 != 0 && m > strip && (m + strip - 1) / strip < self.ovl_ev.len();
         let (x_rb, xs_rb) = if fl == 1 { (k_dim / 2, k_dim / 16) } else { (k_dim, k_dim / 32) };
-        for r0 in (0..m).step_by(strip) {
+        for (si, r0) in (0..m).step_by(strip).enumerate() {
             let ms = (m - r0).min(strip);
             let h_p = b.h.ptr + (r0 * SD * 2) as u64;
             let rv_p = b.rinv.ptr + (r0 * 16) as u64;
@@ -1315,12 +1332,18 @@ impl Model {
                 let pinj_p = prev_inj + (r0 * 16) as u64;
                 let ninj_p = next_inj_out + (r0 * 16) as u64;
                 tc.gx.dense_mix_wb(fl, mo.w, mo.sc, mo.ws2, xq_p, xs_p, k_dim, ms, h_p, pinj_p, nw, inj_w, rv_p, ninj_p, &self.s)?;
+                if !ovl { self.smark("m_gemmwb")?; }
             }
-            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, &self.s)?;
+            let rs = if ovl { self.ovl_ev[si].record(&self.s)?; self.ovl_ev[si].wait_on(&self.s2)?; &self.s2 } else { &self.s };
+            tc.hc_down_h(x.0.ptr, x.1.ptr, h_p, rv_p, nw, dn_p, HC_DN, ms, rs)?;
+            if !ovl { self.smark("m_down")?; }
             let xs_p = a256_p + (ms * HC_R) as u64;
-            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, &self.s, &mut args![dn_p, a256_p, xs_p])?;
-            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, &self.s)?;
+            launch(&bt.k.hc_act_mx8, ms as u32, HC_R as u32, 0, rs, &mut args![dn_p, a256_p, xs_p])?;
+            if !ovl { self.smark("m_act")?; }
+            tc.upmix_h_pq(x.2.ptr, x.3.ptr, a256_p, xs_p, ms, h_p, rv_p, nw, mix_p, rs)?;
+            if !ovl { self.smark("m_up")?; }
         }
+        if ovl { let e = &self.ovl_ev[16]; e.record(&self.s2)?; e.wait_on(&self.s)?; }
         Ok(())
     }
     fn wb_branch_norm_b(&self, m: usize, inj: u64, next_nw: u64, next_inj_w: u64, next_inj_out: u64, rinv: bool) -> R<bool> {
@@ -1486,7 +1509,7 @@ impl Model {
         // FERRITE_MEMX bit mask (kernels at the end of fwdb.cu / gemmx.cu / tcg.cu): 1 normed is never stored (safe for verify too!)
         let mx_ = memx();
         let rinv_ok = mx_ & 1 != 0 && self.bat.as_ref().unwrap().hc_perm && self.bat.as_ref().unwrap().tc.as_ref().map(|t| t.hc_rinv_ok(m)).unwrap_or(false);
-        let wy_f = gfast & 63;
+        let wy_f = gfast & (63 | 256);
         let mut wy_waves: Vec<(usize, usize, u64)> = Vec::new();
         if use_wy {
             let mut chs: Vec<i32> = Vec::new();
@@ -1822,23 +1845,34 @@ impl Model {
                                         let (sb0, sb1, sl0) = (seg[3 * si] as usize, seg[3 * si + 1] as usize, seg[3 * si + 2]);
                                         let mut r_off = sb0;
                                         while r_off < sb1 {
-                                            let sub_m = (sb1 - r_off).min(bt.qsa_b);
+                                            let mut sub_m = (sb1 - r_off).min(bt.qsa_b);
+                                            // FERRITE_QSA_KEYS_MIB (opt-pre, default 0 = off): shrink the sub-batch so its FP16 key matrix
+                                            // (sub_m x max_comp x 2 B) stays L2-resident between the scorer and the selector (rows are independent)
+                                            let kmib = qsa_keys_mib();
+                                            if kmib > 0 {
+                                                let mc = (rows[r_off + sub_m - 1].pos + 1) >> 2;
+                                                let cap = ((kmib << 20) / (2 * mc.max(1)) / 64 * 64).max(64);
+                                                sub_m = sub_m.min(cap);
+                                            }
                                             let max_comp = (rows[r_off + sub_m - 1].pos + 1) >> 2;
                                             let (ro_i, sm_i) = (r_off as i32, sub_m as i32);
                                             if max_comp > 512 {
                                                 if env_bool("FERRITE_QSA_TC_X", true) {
                                                     let gy = ((sub_m + 63) / 64) as u32;
                                                     let gx = (((max_comp + 63) / 64) as u32).min(qsa_tcx_gx());
-                                                    launch2(&kb.qscore_tc_x, (gx, gy), 128, 49152, s, &mut args![pooled, iqp, p_pos, sl0, maxpos, ro_i, sm_i, qk])?;
+                                                    let kx = if env_bool("FERRITE_QSA_XR", false) { &kb.qscore_tc_xr } else if env_bool("FERRITE_QSA_XU", false) { &kb.qscore_tc_xu } else { &kb.qscore_tc_x };
+                                                    launch2(kx, (gx, gy), 128, 49152, s, &mut args![pooled, iqp, p_pos, sl0, maxpos, ro_i, sm_i, qk])?;
                                                 } else {
                                                     launch2(&kb.qscore_tc, (((max_comp + 31) / 32) as u32, ((sub_m + 127) / 128) as u32), 128, 0, s, &mut args![pooled, iqp, p_pos, sl0, maxpos, ro_i, sm_i, qk])?;
                                                 }
                                             }
+                                            self.smark("q_score")?;
                                             if env_bool("FERRITE_QSA_TOPK256", true) {
                                                 launch(&kb.qtopk256, sub_m as u32, 256, 0, s, &mut args![p_pos, maxpos, ro_i, qk, sp, np])?;
                                             } else {
                                                 launch(&kb.qtopk, sub_m as u32, 1024, 0, s, &mut args![p_pos, maxpos, ro_i, qk, sp, np])?;
                                             }
+                                            self.smark("q_topk")?;
                                             r_off += sub_m;
                                         }
                                     }
@@ -1896,7 +1930,11 @@ impl Model {
                                         let nb = ((sb1 - qsa_split + 7) / 8) as u32;
                                         let udet = env_bool("FERRITE_ATTN_UNION_DET", true);
                                         let re_f = re | if udet { 1 << 30 } else { 0 };
-                                        launch2(&kb.attn_tc_qsa_union8, (nb, 2), 256, 56 * 1024, s, &mut args![qo, kcp, vcp, qg, p_pos, p_slot, maxpos, selp, ncp, gt, rs, re_f])?;
+                                        if env_bool("FERRITE_QSA_U8P", false) {
+                                            launch2(&kb.attn_tc_qsa_union8p, (nb, 2), 256, 88 * 1024, s, &mut args![qo, kcp, vcp, qg, p_pos, p_slot, maxpos, selp, ncp, gt, rs, re_f])?;
+                                        } else {
+                                            launch2(&kb.attn_tc_qsa_union8, (nb, 2), 256, 56 * 1024, s, &mut args![qo, kcp, vcp, qg, p_pos, p_slot, maxpos, selp, ncp, gt, rs, re_f])?;
+                                        }
                                     }
                                 }
                             }
@@ -1939,8 +1977,10 @@ impl Model {
                         (l.sg.fmt, l.sg.w, l.sg.sc, l.sg.ws2, MOE_I, b.sgo.ptr, MOE_I),
                         (l.su.fmt, l.su.w, l.su.sc, l.su.ws2, MOE_I, b.suo.ptr, MOE_I),
                     ], b.mixed.ptr, D, D, m)?;
+                    self.smark("r_shared")?;
                     let (wg, ws, mx, rl, sl, mi) = (l.gate, l.sgate, b.mixed.ptr, b.rlog.ptr, b.slog.ptr, m as i32 | pipe_fix());
                     launch(&kb.router_gate_mma, ((m + 31) / 32) as u32, 256, 74240, s, &mut args![wg, ws, mx, rl, sl, mi])?;
+                    self.smark("r_gate")?;
                 } else {
                     self.kcls(wcls);
                     self.gmulti_mix(&[
@@ -1988,13 +2028,19 @@ impl Model {
                 let mut nv4_act: Option<(u64, u64)> = None;
                 let mut fused_gu = false;
                 let mut sfk_used = false;
+                let mut sff_used = false;
                 if !tapping && cal_dir.is_none() && !l.gu_h16 && !l.dn_h16 && !l.gu_h32 && !l.dn_h32 && tc.can_gx_moe_sw(l.gu_fmt, m) {
                     nv4_act = Some(tc.moe_gu_sw_nv4(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, m, s)?);
                     self.mark("exp_gu")?;
                     launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
                     self.mark("swiglu")?;
                 } else if !l.gu_h16 && !l.dn_h16 && (!l.dn_h32 || m <= tc.warp_moe_maxm()) && tc.can_moe_swiglu(l.gu_fmt, m) {
-                    if tc.sfk_ok(l.gu_fmt, l.dn_fmt, m) {
+                    if tc.sfk_ok(l.gu_fmt, l.dn_fmt, m) && tc.sff && tc.sfp && tc.sfp_mask == 3 && !tapping && cal_dir.is_none() {
+                        // opt-dec FERRITE_SFF: shared SwiGLU first (independent), then routed gu+dn in one launch
+                        launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
+                        tc.sff(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, dno, m, s)?;
+                        sff_used = true;
+                    } else if tc.sfk_ok(l.gu_fmt, l.dn_fmt, m) {
                         if tc.sfp && tc.sfp_mask & 1 != 0 { tc.sfp_gu(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?; }
                         else { tc.sfk_gu(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?; }
                         sfk_used = true;
@@ -2003,7 +2049,7 @@ impl Model {
                     }
                     fused_gu = true;
                     self.mark("exp_gu")?;
-                    launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?;
+                    if !sff_used { launch2(&kb.shared_swiglu, (2, mm), 256, 0, s, &mut args![sgo, suo, sact])?; }
                     self.mark("swiglu")?;
                 } else if !tapping && cal_dir.is_none() && tc.pmq_ok(l.gu_fmt, l.dn_fmt, l.dn_h32) {
                     tc.pmq_gu_sw(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, mx_moe, ea, m, s)?;
@@ -2035,6 +2081,8 @@ impl Model {
                 }
                 if let Some((xq_dn, xs_dn)) = nv4_act {
                     pending_acc = tc.moe_dn_from_nv4(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, xq_dn, xs_dn, dno, m, s)?;
+                } else if sff_used {
+                    pending_acc = 0;
                 } else if sfk_used {
                     if tc.sfp && tc.sfp_mask & 2 != 0 { tc.sfp_dn(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?; } else { tc.sfk_dn(ep, bt.ent.ptr, bt.nexp.ptr, bt.prs.ptr, ea, dno, m, s)?; }
                     pending_acc = 0;
@@ -3233,6 +3281,20 @@ fn memx() -> usize {
     *V.get_or_init(|| { env_usize("FERRITE_MEMX", MEMX_DEFAULT) })
 }
 const MEMX_DEFAULT: usize = 1;
+/// FERRITE_HC_OVL bit mask (default 0): 1 MoE write-back strips, 2 mix_wb strips (needs FERRITE_MIX_WB_STRIP=1):
+/// the HC read chain of strip i runs on a side stream while strip i+1 is written back
+fn hc_ovl() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_usize("FERRITE_HC_OVL", 0) })
+}
+fn qsa_keys_mib() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_usize("FERRITE_QSA_KEYS_MIB", 0) })
+}
+fn subprof() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| { env_bool("FERRITE_SUBPROF", false) })
+}
 /// FERRITE_GDN_FAST bit mask, read once.
 fn gdn_fast() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3456,6 +3518,55 @@ pub fn bench_pass(view: &str) -> R<()> {
                 println!("pre N={n} rep {rep}: {:.1} ms ({:.0} tok/s) chunks [{}]", dt * 1e3, n as f64 / dt, cs.join(" "));
             }
             if let Some(r) = m.prof_report() { println!("  pre N={n}: {r}"); }
+        }
+        return Ok(());
+    }
+    // FERRITE_BENCH_DEC=1,6,..: averaged graphed decode passes (opt-dec bench; default off). FERRITE_BENCH_1SLOT=1: one slot,
+    // M consecutive verify rows at FERRITE_BENCH_POS (the shape of speculative decoding); else M slots of 1 row (bench-pass shape).
+    if let Ok(v) = std::env::var("FERRITE_BENCH_DEC") {
+        let ms_list: Vec<usize> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+        let reps = env_usize("FERRITE_BENCH_REPS", 50);
+        let one = env_bool("FERRITE_BENCH_1SLOT", false);
+        let maxpos = ((bpos + 64 * (reps + 16) + 4095) / 4096) * 4096;
+        // FERRITE_BENCH_SPS=k (multi-slot mode): k consecutive verify rows per slot (C4-like 4 streams x ~8 rows when k=8)
+        let sps = env_usize("FERRITE_BENCH_SPS", 1).max(1);
+        m.enable_batch(64, maxpos.max(4096), mmax)?;
+        for &ms in &ms_list {
+            for s in 0..64 { m.reset_slot(s)?; }
+            let mut pos = bpos;
+            if one && bpos > 0 {
+                // fill the slot's context up to bpos with prefill chunks
+                let mut p0 = 0usize;
+                while p0 < bpos { let c = (bpos - p0).min(mmax); let rows: Vec<Row> = (0..c).map(|j| Row { slot: 0, tok: 2000 + ((p0 + j) * 7919 % 150000) as u32, pos: p0 + j, logits: false }).collect(); m.forward(&rows)?; p0 += c; }
+            }
+            let mut tsum = 0.0f64; let mut tv: Vec<f64> = vec![];
+            for step in 0..(reps + 8) {
+                let t;
+                if one {
+                    let rows: Vec<Row> = (0..ms).map(|j| Row { slot: 0, tok: 1000 + (step * 7 + j) as u32, pos: pos + j, logits: true }).collect();
+                    t = Instant::now();
+                    m.forward_v(&rows, true)?;
+                    m.commit_rows(&[(0, 0, 1)])?;
+                    m.finish_commit();
+                    pos += 1;
+                } else if sps > 1 {
+                    let rows: Vec<Row> = (0..ms).map(|i| Row { slot: i / sps, tok: 1000 + (i * 7 + step) as u32, pos: bpos + step + i % sps, logits: true }).collect();
+                    let parts: Vec<(usize, usize, usize)> = (0..(ms + sps - 1) / sps).map(|s| (s, 0, 1)).collect();
+                    t = Instant::now();
+                    m.forward_v(&rows, true)?;
+                    m.commit_rows(&parts)?;
+                    m.finish_commit();
+                } else {
+                    let rows: Vec<Row> = (0..ms).map(|s| Row { slot: s, tok: 1000 + (s * 7 + step) as u32, pos: bpos + step, logits: true }).collect();
+                    t = Instant::now();
+                    m.forward(&rows)?;
+                }
+                if step == 3 { m.prof_report(); }
+                if step >= 8 { let d = t.elapsed().as_secs_f64(); tsum += d; tv.push(d); }
+            }
+            tv.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("dec{} M={ms:<2} pos={bpos}: {:.3} ms/pass (avg of {reps}) min {:.3} med {:.3}", if one { "1slot" } else { "" }, tsum * 1e3 / reps as f64, tv[0] * 1e3, tv[tv.len() / 2] * 1e3);
+            if let Some(r) = m.prof_report() { println!("  M={ms}: {r}"); }
         }
         return Ok(());
     }

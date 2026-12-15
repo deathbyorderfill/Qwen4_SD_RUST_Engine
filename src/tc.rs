@@ -125,6 +125,7 @@ pub struct Tc {
     sfp_grid: u32,
     /// FERRITE_SFP_MASK (debug): 1 = persistent gu, 2 = persistent dn, 3 = both (default)
     pub sfp_mask: usize,
+    pub upmix4: std::cell::Cell<usize>,
     /// FERRITE_PMOE_P=1: pipelined SF4D64 prefill experts (tc_pmq_*; bit-identical to tc_pmoe_sf4d6) with gate/up fused with
     /// the routed SwiGLU + H_32 (pmq_gu_sw), default off
     pub pmoe_p: bool,
@@ -133,6 +134,9 @@ pub struct Tc {
     csm_mx8_max: usize,
     csm_b64: bool,
     coal_dense: bool,
+    /// opt-dec FERRITE_SFF: fused persistent gu+dn launch (tc_sff_nt*), per-entry counters in sff_done
+    pub sff: bool,
+    sff_done: DBuf,
     pub gx: Gx,
 }
 
@@ -161,6 +165,7 @@ pub struct Gx {
     pub gm_mib: usize,
     /// FERRITE_GX_PDL_LATE: dense kernels request their static weight prologue before the PDL wait
     pub pdl_late: bool,
+    pub xqh_v: std::cell::Cell<usize>,
     bufs: std::cell::RefCell<Vec<Option<DBuf>>>,
 }
 pub const GX_MOE: usize = 1;
@@ -189,8 +194,10 @@ impl Gx {
         names.push("gx_dense_xqh_r16_t1_c8".into());
         names.push("gx_dense_xqh_r8_t1_c4".into());
         names.push("gx_dense_xqh_r4_t1_c2".into());
+        for v in XQH2_CFG.iter() { names.push(format!("gx_dense_xqh2_r{}_c{}_w{}_s{}", v.0, v.1, v.2, v.3)); }
         names.push("gx_dense_mix_wb_f3".into());
         names.push("gx_dense_mix_wb_f1".into());
+        names.push("gx_dense_mix_wb_f3_pf".into());
         names.push("gx_hc_fin_rinv".into());
         for n in names {
             let fx = m.func(&n)?;
@@ -210,6 +217,7 @@ impl Gx {
             gm: env_usize("FERRITE_GX_GM", 0).min(255),
             gm_mib: env_usize("FERRITE_GX_GM_MIB", 0),
             pdl_late: env_bool("FERRITE_GX_PDL_LATE", false),
+            xqh_v: std::cell::Cell::new(env_usize("FERRITE_HCDN2", 0)),
             bufs: std::cell::RefCell::new(vec![
                 Some(DBuf::new(32 << 20)?), Some(DBuf::new(2 << 20)?),
                 None, None, Some(DBuf::new(1 << 20)?), None,
@@ -285,6 +293,18 @@ impl Gx {
     }
     /// FERRITE_MEMX bit 1: dense_xq whose activation is rebuilt from h [m][k] (bf16), rinv [m][4] and the norm weights nw [k]
     pub fn dense_xqh(&self, mats: &[(u64, u64, f32, usize, u64, usize)], h: u64, rinv: u64, nw: u64, k: usize, m: usize, s: &Stream) -> R<()> {
+        // FERRITE_HCDN2 (default 0): register-prefetched variant gx_dense_xqh2 (bit-identical); value = 1 + index into XQH2_CFG
+        let v2 = self.xqh_v.get();
+        if v2 != 0 && m > 768 && m <= env_usize("FERRITE_HCDN2_MAXM", 1024) {
+            let (nr, ct, wt, st) = XQH2_CFG[(v2 - 1).min(XQH2_CFG.len() - 1)];
+            let (tn, tm, nt) = (16 * nr * wt, 8 * ct, 32 * nr);
+            let (a, b0) = Self::gx_args(mats, tn);
+            let f = &self.f[&format!("gx_dense_xqh2_r{nr}_c{ct}_w{wt}_s{st}")];
+            let sm = (st * Self::stage_bytes(3, tn, tm)).max(tm * tn * 4) + tm * 16;
+            let (k_, m_) = (k as i32, m as i32);
+            unsafe { f.launch((((m + tm - 1) / tm) as u32, b0 as u32, 1), (nt as u32, 1, 1), sm as u32, s.s, &mut args![a, h, rinv, nw, k_, m_])?; }
+            return Ok(());
+        }
         if m <= 768 {
             let (tn, tm) = (64, 16);
             let (a, b0) = Self::gx_args(mats, tn);
@@ -318,7 +338,9 @@ impl Gx {
         let det = env_bool("FERRITE_MIXWB_DET", true);
         let ss_ia = self.buf(4, m * 20 * 4 * if det { 16 } else { 1 }, s)?;
         if !det { cuda::zero_async(ss_ia, m * 20 * 4, s)?; }
-        let f = &self.f[if fl == 1 { "gx_dense_mix_wb_f1" } else { "gx_dense_mix_wb_f3" }];
+        // FERRITE_MIXWB_PF=1 (default off): the MXFP8 kernel prefetches its h tile into L2 during the mainloop (bit-identical)
+        let pf = env_bool("FERRITE_MIXWB_PF", false);
+        let f = &self.f[if fl == 1 { "gx_dense_mix_wb_f1" } else if pf { "gx_dense_mix_wb_f3_pf" } else { "gx_dense_mix_wb_f3" }];
         let sm = (2 * Self::stage_bytes(fl, 128, 128)).max(128 * 128 * 4);
         let (k_, m_) = (k as i32, m as i32 | if det { 1 << 30 } else { 0 });
         unsafe { f.launch((((m + 127) / 128) as u32, (2048 / 128) as u32, 1), (256, 1, 1), sm as u32, s.s,
@@ -394,6 +416,10 @@ fn pmoe4_nv_smem(st: usize) -> usize {
 pub fn rowinv() -> bool { env_bool("FERRITE_ROWINV", true) }
 fn warp_mb(m: usize) -> usize { if m <= 1 { 1 } else if m <= 4 { 4 } else if m <= 8 { 8 } else if m <= 12 { 12 } else if m <= 16 { 16 } else if m <= 24 { 24 } else { 32 } }
 fn ct_of(m: usize) -> usize { if m <= 8 { 1 } else if m <= 16 { 2 } else if m <= 32 { 4 } else { 8 } }
+/// shared memory of tc_mxf8_upmix_x4 (UX4_SMEM in tcg.cu)
+pub const UX4_SMEM: u32 = (128 * 272 + 128 * 8 + 256 + 2 * (64 * 272 + 64 * 8) + 64 * 4 * 32 * 2 + 64 * 4 * 4 + 64 * 32 * 2) as u32;
+/// gx_dense_xqh2 configs (warp row groups, token fragments, row fragments, stages)
+pub const XQH2_CFG: [(usize, usize, usize, usize); 9] = [(8, 4, 1, 2), (8, 4, 1, 3), (4, 2, 1, 2), (4, 2, 1, 3), (8, 8, 1, 2), (4, 8, 2, 2), (16, 4, 1, 2), (8, 8, 2, 2), (4, 4, 2, 2)];
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
         Ok("1") | Ok("true") => true,
@@ -408,6 +434,9 @@ fn env_usize(name: &str, default: usize) -> usize {
 impl Tc {
     pub fn load() -> R<Tc> {
         let m = Module::load(cuda::cubin("tcg"))?;
+        // opt-dec: FERRITE_PF bit mask (kernels/tcg.cu g_pf): L2 bulk prefetch of the GEMV weight slab before PDL_WAIT (default off)
+        let pf = env_usize("FERRITE_PF", 0);
+        if pf != 0 { m.set_global_i32("g_pf", pf as i32)?; }
         let mut f = HashMap::new();
         for fm in [0usize, 1, 3] {
             for r in [16usize, 32] {
@@ -449,9 +478,10 @@ impl Tc {
                 }
             }
         }
-        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_warp_moe_sf4d5_gu_sw_c1", "tc_warp_moe_sf4d5_gu_sw_c8", "tc_warp_moe_sf4d6_gu_sw_c1", "tc_warp_moe_sf4d6_gu_sw_c8", "tc_warp_moe_sf4d5_dn_h32_c1", "tc_warp_moe_sf4d5_dn_h32_c8", "tc_warp_moe_sf4d6_dn_h32_c1", "tc_warp_moe_sf4d6_dn_h32_c8", "tc_warp_moe_sf4d5_dn_c1", "tc_warp_moe_sf4d5_dn_c8", "tc_warp_moe_sf4d6_dn_c1", "tc_warp_moe_sf4d6_dn_c8", "tc_moe_sf4d5_dn_h32", "tc_moe_sf4d6_dn_h32", "tc_moe_sf4d5_dn", "tc_moe_sf4d6_dn", "tc_pmoe_sf4d5_g1", "tc_pmoe_sf4d5_g0", "tc_pmoe_sf4d6_g1", "tc_pmoe_sf4d6_g0", "tc_sfk_gu_nt1", "tc_sfk_gu_nt2", "tc_sfk_gu_nt3", "tc_sfk_gu_nt4", "tc_sfk_dn_nt1", "tc_sfk_dn_nt2", "tc_sfk_dn_nt3", "tc_sfk_dn_nt4", "sfk_init_lut", "tc_sfp_gu_nt1", "tc_sfp_gu_nt2", "tc_sfp_gu_nt3", "tc_sfp_gu_nt4", "tc_sfp_dn_nt1", "tc_sfp_dn_nt2", "tc_sfp_dn_nt3", "tc_sfp_dn_nt4", "tc_pmq_sf4d6_g1", "tc_pmq_sf4d6_g0", "tc_pmq_sf4d6_g1_sw", "tc_pmq_dn_r4", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2", "tc_pmoe_sf4d5_g1_pf", "tc_pmoe_sf4d5_g0_pf", "tc_pmoe_sf4d6_g1_pf", "tc_pmoe_sf4d6_g0_pf", "tc_pmoe_sf4d5_g1_t128", "tc_pmoe_sf4d5_g0_t128", "tc_pmoe_sf4d6_g1_t128", "tc_pmoe_sf4d6_g0_t128", "tc_pmoe_sf4d5_g1_pf_t128", "tc_pmoe_sf4d5_g0_pf_t128", "tc_pmoe_sf4d6_g1_pf_t128", "tc_pmoe_sf4d6_g0_pf_t128"] {
+        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_warp_moe_sf4d5_gu_sw_c1", "tc_warp_moe_sf4d5_gu_sw_c8", "tc_warp_moe_sf4d6_gu_sw_c1", "tc_warp_moe_sf4d6_gu_sw_c8", "tc_warp_moe_sf4d5_dn_h32_c1", "tc_warp_moe_sf4d5_dn_h32_c8", "tc_warp_moe_sf4d6_dn_h32_c1", "tc_warp_moe_sf4d6_dn_h32_c8", "tc_warp_moe_sf4d5_dn_c1", "tc_warp_moe_sf4d5_dn_c8", "tc_warp_moe_sf4d6_dn_c1", "tc_warp_moe_sf4d6_dn_c8", "tc_moe_sf4d5_dn_h32", "tc_moe_sf4d6_dn_h32", "tc_moe_sf4d5_dn", "tc_moe_sf4d6_dn", "tc_pmoe_sf4d5_g1", "tc_pmoe_sf4d5_g0", "tc_pmoe_sf4d6_g1", "tc_pmoe_sf4d6_g0", "tc_sfk_gu_nt1", "tc_sfk_gu_nt2", "tc_sfk_gu_nt3", "tc_sfk_gu_nt4", "tc_sfk_dn_nt1", "tc_sfk_dn_nt2", "tc_sfk_dn_nt3", "tc_sfk_dn_nt4", "sfk_init_lut", "tc_sfp_gu_nt1", "tc_sfp_gu_nt2", "tc_sfp_gu_nt3", "tc_sfp_gu_nt4", "tc_sfp_dn_nt1", "tc_sfp_dn_nt2", "tc_sfp_dn_nt3", "tc_sfp_dn_nt4", "tc_sff_nt1", "tc_sff_nt2", "tc_sff_nt3", "tc_sff_nt4", "tc_pmq_sf4d6_g1", "tc_pmq_sf4d6_g0", "tc_pmq_sf4d6_g1_sw", "tc_pmq_dn_r4", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2", "tc_pmoe_sf4d5_g1_pf", "tc_pmoe_sf4d5_g0_pf", "tc_pmoe_sf4d6_g1_pf", "tc_pmoe_sf4d6_g0_pf", "tc_pmoe_sf4d5_g1_t128", "tc_pmoe_sf4d5_g0_t128", "tc_pmoe_sf4d6_g1_t128", "tc_pmoe_sf4d6_g0_t128", "tc_pmoe_sf4d5_g1_pf_t128", "tc_pmoe_sf4d5_g0_pf_t128", "tc_pmoe_sf4d6_g1_pf_t128", "tc_pmoe_sf4d6_g0_pf_t128"] {
             f.insert(n.into(), m.func(n)?);
         }
+        { let fx = m.func("tc_mxf8_upmix_x4")?; fx.set_max_dyn_smem(UX4_SMEM as i32)?; f.insert("tc_mxf8_upmix_x4".into(), fx); }
         for mm in [1usize, 4, 8, 12, 16, 24, 32] {
             let nm = format!("tc_warp_multi_mix_m{mm}"); f.insert(nm.clone(), m.func(&nm)?);
             for fm in [0usize, 1, 3] {
@@ -514,7 +544,9 @@ impl Tc {
         for nt in 1..=4 {
             f[&format!("tc_sfp_gu_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
             f[&format!("tc_sfp_dn_nt{nt}")].set_max_dyn_smem(SFP_DN_SMEM as i32)?;
+            f[&format!("tc_sff_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM.max(SFP_DN_SMEM) as i32)?;
         }
+        let sff_done = { let d = DBuf::new(4096)?; d.zero()?; d };
         let tc = Tc {
             _m: m, f, group, group_c, group2,
             pipe: env_usize("FERRITE_MOE_PIPE", 2),
@@ -547,6 +579,7 @@ impl Tc {
             sfk: env_bool("FERRITE_SF4D_K", false) || env_bool("FERRITE_SF4D_P", false),
             sfp: env_bool("FERRITE_SF4D_P", false),
             sfp_mask: env_usize("FERRITE_SFP_MASK", 3),
+            upmix4: std::cell::Cell::new(env_usize("FERRITE_UPMIX4", 0)),
             pmoe_p: env_bool("FERRITE_PMOE_P", false),
             sfp_grid: {
                 let d = Device::open(0)?;
@@ -559,6 +592,7 @@ impl Tc {
             csm_mx8_max: env_usize("FERRITE_CSM_MX8_MAX", 16),
             csm_b64: env_bool("FERRITE_CSM_B64", false),
             coal_dense: env_bool("FERRITE_COAL_DENSE", true),
+            sff: env_bool("FERRITE_SFF", false), sff_done,
             gx: Gx::load()?,
         };
         tc.sfk_init()?;
@@ -999,6 +1033,14 @@ impl Tc {
     /// Pre-quantized Xq/Xs + FIFO-overlapped hsrc HC up + gate + mix (eliminates 64x redundant quant32!)
     #[allow(clippy::too_many_arguments)]
     pub fn upmix_h_pq(&self, w: u64, ws: u64, xq: u64, xs: u64, m: usize, h: u64, rinv: u64, nw: u64, mixed: u64, s: &Stream) -> R<()> {
+        // FERRITE_UPMIX4 = number of persistent CTAs (0 = off, default): tc_mxf8_upmix_x4, bit-identical to x3
+        let u4 = self.upmix4.get();
+        if u4 > 0 {
+            let f = &self.f["tc_mxf8_upmix_x4"];
+            let m_ = m as i32;
+            unsafe { f.launch((u4 as u32, 1, 1), (256, 1, 1), UX4_SMEM, s.s, &mut args![w, ws, xq, xs, m_, h, rinv, nw, mixed])?; }
+            return Ok(());
+        }
         let f = &self.f["tc_mxf8_upmix_x3"];
         let sm = 2 * mx8_pt_stage(16) + 64 * 4 * 64 + 64 * 16 + 4 * 64;
         let m_ = m as i32;
@@ -1116,6 +1158,16 @@ impl Tc {
         let nt = ((m + 7) / 8).clamp(1, 4);
         let f = &self.f[&format!("tc_sfp_gu_nt{nt}")];
         unsafe { f.launch((self.sfp_grid, 1, 1), (288, 1, 1), SFP_GU_SMEM, s.s, &mut args![ep, ent, nexp, prs, x, eact])?; }
+        Ok(())
+    }
+    /// opt-dec FERRITE_SFF: sfp_gu + sfp_dn in one persistent launch (bit-identical).
+    pub fn sff(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, y: u64, m: usize, s: &Stream) -> R<()> {
+        let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
+        let y = if bfo != 0 { self.dn_bf } else { y };
+        let nt = ((m + 7) / 8).clamp(1, 4);
+        let f = &self.f[&format!("tc_sff_nt{nt}")];
+        let done = self.sff_done.ptr;
+        unsafe { f.launch((self.sfp_grid, 1, 1), (288, 1, 1), SFP_GU_SMEM.max(SFP_DN_SMEM), s.s, &mut args![ep, ent, nexp, prs, x, eact, y, bfo, done])?; }
         Ok(())
     }
     /// SFP down projection from the rotated eact of sfk_gu / sfp_gu.
@@ -1530,6 +1582,55 @@ pub fn gemm_bench() -> R<()> {
         ("shared down fp4 2048x512", FP4, vec![(2048, true)], 512),
         ("router bf16 256(+1)x2048", BF16, vec![(256, false), (1, false)], 2048),
     ];
+    if std::env::var("FERRITE_GB_UPMIX").is_ok() {
+        let h = DBuf::from_slice(&rand_bf16(m * 8192, 4321, 8192))?;
+        let rv: Vec<f32> = (0..m * 4).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let rinv = DBuf::from_slice(&rv)?;
+        let nw = DBuf::from_slice(&rand_bf16(8192, 99, 0))?;
+        let wb = DBuf::from_slice(&rand_bf16(8192 * 256, 777, 0))?;
+        let (c, sc) = requant8(wb.ptr, 8192, 256, &s)?;
+        let act = DBuf::from_slice(&rand_bf16(m * 256, 55, 256))?;
+        let (xq, xs) = tc.gx.pack_mx8(act.ptr, 256, 256, m, 0, &s)?;
+        let y = DBuf::new(m * 2048 * 2)?;
+        let flops = 2.0 * (256 * 8192 * m) as f64;
+        let mut h0 = 0u64;
+        for (vi, v) in [0usize, 48, 96, 144, 192].iter().enumerate() {
+            tc.upmix4.set(*v);
+            y.zero()?;
+            let us = time(&s, iters, |_| tc.upmix_h_pq(c.ptr, sc.ptr, xq, xs, m, h.ptr, rinv.ptr, nw.ptr, y.ptr, &s))?;
+            s.sync()?;
+            let b: Vec<u8> = y.download(m * 2048 * 2)?;
+            let hh = fnv(&b);
+            if vi == 0 { h0 = hh; }
+            println!("upmix M={m} ncta {v:<4} {:8.3} ms {:6.1} TFLOPS {}", us / 1e3, flops / us * 1e-6, if hh == h0 { "bit-identical" } else { "DIFFERENT" });
+        }
+        tc.upmix4.set(0);
+        return Ok(());
+    }
+    if std::env::var("FERRITE_GB_HCDN").is_ok() {
+        let k = 8192usize;
+        let h = DBuf::from_slice(&rand_bf16(m * k, 4321, k))?;
+        let rv: Vec<f32> = (0..m * 4).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        let rinv = DBuf::from_slice(&rv)?;
+        let nw = DBuf::from_slice(&rand_bf16(k, 99, 0))?;
+        let wb = DBuf::from_slice(&rand_bf16(256 * k, 777, 0))?;
+        let (c, sc) = requant8(wb.ptr, 256, k, &s)?;
+        let y = DBuf::new(m * 260 * 4)?;
+        let flops = 2.0 * (256 * k * m) as f64;
+        let mut h0 = 0u64;
+        for v in 0..=XQH2_CFG.len() {
+            tc.gx.xqh_v.set(v);
+            let us = time(&s, iters, |_| tc.gx.dense_xqh(&[(c.ptr, sc.ptr, 1.0, 256, y.ptr, 260)], h.ptr, rinv.ptr, nw.ptr, k, m, &s))?;
+            s.sync()?;
+            let b: Vec<u8> = y.download(m * 260 * 4)?;
+            let hh = fnv(&b);
+            if v == 0 { h0 = hh; }
+            let cfg = if v == 0 { "old".to_string() } else { format!("{:?}", XQH2_CFG[v - 1]) };
+            println!("hcdn M={m} v{v} {cfg:<16} {:8.3} ms {:6.1} TFLOPS {}", us / 1e3, flops / us * 1e-6, if hh == h0 { "bit-identical" } else { "DIFFERENT" });
+        }
+        tc.gx.xqh_v.set(0);
+        return Ok(());
+    }
     for (name, fmt, ns, k) in &cases {
         if !only.is_empty() && !name.contains(only.as_str()) { continue; }
         let (fmt, k) = (*fmt, *k);

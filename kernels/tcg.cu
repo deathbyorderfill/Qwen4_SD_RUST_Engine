@@ -28,6 +28,14 @@ __device__ __forceinline__ uint4 ldw16(const void* p) {
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
     return r;
 }
+// opt-dec FERRITE_PF (host sets g_pf once; default 0 = off): before PDL_WAIT, a dependent-launched GEMV issues L2 bulk prefetches
+// for the rest of its CTA's weight slab, so the DRAM streams it while the predecessor chain (latency-bound kernels) still runs.
+// Prefetch has no effect on results. bit 1: coal dense/multi (mix_out, hcr_down, shared down, head).
+__device__ int g_pf = 0;
+__device__ __forceinline__ void pf_l2(const void* p, uint32_t bytes) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void pf_l2_line(const void* p) { asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); }
 __device__ __forceinline__ uint2 ldw8(const void* p) {
     uint2 r;
     asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
@@ -3487,6 +3495,15 @@ __device__ __forceinline__ void tc_coal_dense_blk(
         cp_commit();
     };
     if (nit > 0) stage_w(0, 0);
+    if ((g_pf & 1) && nit > 1 && tid < 64) {
+        const size_t rbytes = (FMT == 4) ? (size_t)(K >> 2) : ((FMT == 1) ? (size_t)(K >> 1) : ((FMT == 3) ? (size_t)K : (size_t)K * 2));
+        const size_t kb1 = (FMT == 4) ? (size_t)((k0 + BK) >> 2) : ((FMT == 1) ? (size_t)((k0 + BK) >> 1) : ((FMT == 3) ? (size_t)(k0 + BK) : (size_t)(k0 + BK) * 2));
+        const int gr = min(nb0 + tid, N - 1);
+        pf_l2(W + (size_t)gr * rbytes + kb1, (uint32_t)(nit - 1) * 128u);
+        if constexpr (FMT == 3) pf_l2_line(Ws + (size_t)gr * (K >> 5) + (k0 >> 5));
+        else if constexpr (FMT == 1) pf_l2_line(Ws + (size_t)gr * (K >> 4) + (k0 >> 4));
+        else if constexpr (FMT == 4) pf_l2_line(Ws + (size_t)gr * (K >> 5) + (k0 >> 5));
+    }
     PDL_WAIT;
 #pragma unroll 1
     for (int it = 0; it < nit; it++) {
@@ -4630,9 +4647,15 @@ __device__ __forceinline__ void sfp_cbar() { asm volatile("bar.sync 1, 256;" :::
 constexpr int SFP_META = 40, SFP_DN_CODE = 128 * 160, SFP_DN_XOFF = SFP_DN_CODE + 1024, SFP_DN_XRS = 1040;
 __host__ __device__ constexpr int sfp_dn_slot(int xs) { return SFP_DN_XOFF + xs * 8 * SFP_DN_XRS; }
 __host__ __device__ constexpr int sfp_dn_smem(int ns, int xs) { return 8192 + ns * sfp_dn_slot(xs) + ns * SFP_META * 4 + 2 * ns * 8; }
-template <int NT, int NSLOT, int XS>
+__device__ __forceinline__ uint4 sff_ldx(const void* p) { // eact written by this same kernel (fused path): coherent L2 load
+    uint4 r;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ int sff_ld_acq(const int* p) { int v; asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+template <int NT, int NSLOT, int XS, int FU = 0>
 __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const int* __restrict__ ent, const int* __restrict__ nexp,
-        const int* __restrict__ prs, const bf16* __restrict__ X, float* __restrict__ Y, int bfo) {
+        const int* __restrict__ prs, const bf16* __restrict__ X, float* __restrict__ Y, int bfo, int* __restrict__ done = nullptr) {
     extern __shared__ __align__(128) uint8_t sfp_sm[];
     constexpr int SLOT = sfp_dn_slot(XS);
     uint32_t* s_lut = reinterpret_cast<uint32_t*>(sfp_sm);
@@ -4653,6 +4676,12 @@ __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const
             const int slot = i % NSLOT;
             if (i >= NSLOT) sfp_wait(bar0 + 8 * (NSLOT + slot), ((i / NSLOT) & 1) ^ 1);
             const int ei = u >> 4, rb = u & 15;
+            if constexpr (FU != 0) {
+                // fused: this unit's eact rows come from the 16 gu units of entry ei, possibly on other CTAs
+                if (lane == 0) { while (sff_ld_acq(done + ei) < 16) { } }
+                __syncwarp();
+                asm volatile("fence.proxy.async.global;" ::: "memory");
+            }
             const int e = ent[3 * ei], start = ent[3 * ei + 1], cnt = min(ent[3 * ei + 2], NT * 8);
             const ExpPtr* E = ep + e;
             int* m = s_meta + slot * SFP_META;
@@ -4700,7 +4729,7 @@ __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const
         uint4 xn[NT][2];
 #pragma unroll
         for (int j = 0; j < NT; j++) {
-            if ((!XS || j > 0) && xv[j]) { xn[j][0] = sfk_ldx(xp[j]); xn[j][1] = sfk_ldx(xp[j] + 8); }
+            if ((!XS || j > 0) && xv[j]) { if (FU) { xn[j][0] = sff_ldx(xp[j]); xn[j][1] = sff_ldx(xp[j] + 8); } else { xn[j][0] = sfk_ldx(xp[j]); xn[j][1] = sfk_ldx(xp[j] + 8); } }
             else { xn[j][0] = make_uint4(0u, 0u, 0u, 0u); xn[j][1] = xn[j][0]; }
         }
         uint32_t hc[2][2];
@@ -4724,7 +4753,10 @@ __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const
             for (int j = 0; j < NT; j++) {
                 if (XS && j == 0) { xb[0][0] = sfp_ld128(xs0 + 128 * s); xb[0][1] = sfp_ld128(xs0 + 128 * s + 16); continue; }
                 xb[j][0] = xn[j][0]; xb[j][1] = xn[j][1];
-                if (s + 1 < 8 && xv[j]) { xn[j][0] = sfk_ldx(xp[j] + 64 * (s + 1)); xn[j][1] = sfk_ldx(xp[j] + 64 * (s + 1) + 8); }
+                if (s + 1 < 8 && xv[j]) {
+                    if (FU) { xn[j][0] = sff_ldx(xp[j] + 64 * (s + 1)); xn[j][1] = sff_ldx(xp[j] + 64 * (s + 1) + 8); }
+                    else { xn[j][0] = sfk_ldx(xp[j] + 64 * (s + 1)); xn[j][1] = sfk_ldx(xp[j] + 64 * (s + 1) + 8); }
+                }
             }
             const uint32_t LA = sfp_ld32(rA + 16 * s + 4 * t), LB = sfp_ld32(rB + 16 * s + 4 * t);
             const uint32_t hA = ((hc[0][s >> 2] >> (8 * (s & 3))) & 0xffu) << 11, hB = ((hc[1][s >> 2] >> (8 * (s & 3))) & 0xffu) << 11;
@@ -4770,6 +4802,19 @@ __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const
                 }
             }
     }
+    if constexpr (FU != 0) {
+        // last CTA out resets the per-entry counters for the next launch (all spins of this launch are over by then)
+        sfp_cbar();
+        if (tid == 0) {
+            __threadfence();
+            if (atomicAdd(done + 1023, 1) == (int)gridDim.x - 1) {
+                const int ne = *nexp;
+                for (int k = 0; k < ne; k++) done[k] = 0;
+                done[1023] = 0;
+                __threadfence();
+            }
+        }
+    }
 }
 #define SFP_DN(NT, NS, XS, SUF) extern "C" __global__ void __launch_bounds__(288, 1) tc_sfp_dn##SUF##_nt##NT( \
         const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, float* Y, int bfo) { \
@@ -4779,9 +4824,9 @@ SFP_DN(1, 3, 1, ) SFP_DN(2, 3, 1, ) SFP_DN(3, 3, 1, ) SFP_DN(4, 3, 1, )
 // ---- gate+up: unit = (entry, 32-row block) = 32 gate + 32 up rows x 640 B + 2 KB scales; row r at r * 656 ----
 constexpr int SFP_GU_RS = 656, SFP_GU_CODE = 64 * SFP_GU_RS, SFP_GU_SLOT = SFP_GU_CODE + 2048;
 __host__ __device__ constexpr int sfp_gu_smem(int ns) { return 8192 + ns * SFP_GU_SLOT + ns * SFP_META * 4 + 2 * ns * 8; }
-template <int NT, int NSLOT>
+template <int NT, int NSLOT, int FU = 0>
 __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const int* __restrict__ ent, const int* __restrict__ nexp,
-        const int* __restrict__ prs, const bf16* __restrict__ X, bf16* __restrict__ eact) {
+        const int* __restrict__ prs, const bf16* __restrict__ X, bf16* __restrict__ eact, int* __restrict__ done = nullptr) {
     extern __shared__ __align__(128) uint8_t sfp_sm[];
     static_assert(8 * 2 * NT * 16 * 8 * 4 <= SFP_GU_SLOT, "reduction buffer must fit a slot");
     uint32_t* s_lut = reinterpret_cast<uint32_t*>(sfp_sm);
@@ -4818,8 +4863,8 @@ __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const
             if (lane == 0) sfp_bulk(dst + SFP_GU_CODE, E->gs + (size_t)rb * 32 * 32, 1024, fb);
             if (lane == 1) sfp_bulk(dst + SFP_GU_CODE + 1024, E->us + (size_t)rb * 32 * 32, 1024, fb);
         }
-        return;
-    }
+        if constexpr (FU == 0) return;
+    } else {
     const int g = lane >> 2, t = lane & 3, kq = warp >> 1, rh = warp & 1;
     const uint32_t lut = (uint32_t)__cvta_generic_to_shared(s_lut) + 8u * (lane & 15);
     const uint32_t sel = (uint32_t)t | ((uint32_t)(t + 4) << 4);
@@ -4947,9 +4992,14 @@ __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const
             }
             eact[(size_t)rows_tk * Q4_ACT_TOT + ks_tk * Q4_MOE_I + blk * 32 + lane] = __float2bfloat16_rn(v * 0.1767766952966369f);
         }
+        if constexpr (FU != 0) {
+            sfp_cbar(); // all eact rows of this unit stored
+            if (tid == 0) { __threadfence(); atomicAdd(done + (u >> 4), 1); }
+        }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); // generic s_red writes before the async refill
         __syncwarp();
         if (lane == 0) sfp_arrive(bar0 + 8 * (NSLOT + slot));
+    }
     }
 }
 // (Tried: the gu producer warming L2 with the first dn units after its last unit: no net change, DRAM bytes just move.)
@@ -4957,6 +5007,21 @@ __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const
         const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, bf16* eact) { \
     PDL_LAUNCH; sfp_gu_impl<NT, 2>(ep, ent, nexp, prs, X, eact); }
 SFP_GU(1) SFP_GU(2) SFP_GU(3) SFP_GU(4)
+// opt-dec FERRITE_SFF: gate/up and down in ONE persistent launch. Same units, same instruction sequences, same eact, so
+// outputs are bit-identical to sfp_gu + sfp_dn. A down unit of entry ei starts as soon as the 16 gu units of ei are done
+// (global per-entry counters), so dn's start-up and gu's uneven tail overlap instead of running back to back.
+// done: int[1024] zero-initialised; the last CTA resets it. grid = SM count (all CTAs co-resident), 288 threads.
+#define SFF(NT) extern "C" __global__ void __launch_bounds__(288, 1) tc_sff_nt##NT( \
+        const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, bf16* eact, float* Y, int bfo, int* done) { \
+    PDL_LAUNCH; \
+    sfp_gu_impl<NT, 2, 1>(ep, ent, nexp, prs, X, eact, done); \
+    __syncthreads(); \
+    { extern __shared__ __align__(128) uint8_t sfp_sm[]; \
+      const uint32_t b0 = (uint32_t)__cvta_generic_to_shared(sfp_sm) + 8192 + 2 * SFP_GU_SLOT + 2 * SFP_META * 4; \
+      if (threadIdx.x < 4) asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(b0 + 8 * threadIdx.x) : "memory"); } \
+    __syncthreads(); \
+    sfp_dn_impl<NT, 3, 1, 1>(ep, ent, nexp, prs, eact, Y, bfo, done); }
+SFF(1) SFF(2) SFF(3) SFF(4)
 
 // ============================================================================================================
 // PMQ (FERRITE_PMOE_P=1): pipelined SF4D64 prefill experts (M > 31), drop-in for tc_pmoe_sf4d6_g{0,1} (same grid, same
@@ -5277,3 +5342,160 @@ __device__ __forceinline__ void pmq_dn_impl(const ExpPtr* __restrict__ ep, const
         const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, float* Y, int bfo) { \
     PDL_ENTRY pmq_dn_impl<NRB>(ep, ent, nexp, prs, X, Y, bfo); }
 PMQ_DN(4) // (NRB 2/8/16 measured: 40.2 / 41.5 / 37.0 TFLOPS vs 41.4 for 4 at M = 2048)
+
+// ============================================================================================================
+// FERRITE_UPMIX4 (opt-pre 2026-12-14): persistent HC up + gate + mix. Same operands, mma chain and epilogue arithmetic as
+// tc_mxf8_upmix_x3 (bit-identical), but each CTA keeps one 128-row x K=256 weight tile resident in shared memory and walks
+// a contiguous run of (weight tile, 64-token tile) work items: the next token tile's Xq/Xs are prefetched during the
+// mma of the current one and the h slab of the next tile during the epilogue, so the L2 latency is no longer paid per
+// 64-K stage (x3: 1024 short CTAs per 1024 rows, 4 dependent load rounds each). grid (n_cta) x 256, smem 93440 B.
+// ============================================================================================================
+#define UX4_WS 272
+#define UX4_SMEM (128 * UX4_WS + 128 * 8 + 256 + 2 * (64 * UX4_WS + 64 * 8) + 64 * 4 * 32 * 2 + 64 * 4 * 4 + 64 * 32 * 2)
+extern "C" __global__ void __launch_bounds__(256, 1) tc_mxf8_upmix_x4(
+        const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws,
+        const uint8_t* __restrict__ Xq_g, const uint8_t* __restrict__ Xs_g, int M,
+        const bf16* __restrict__ hsrc, const float* __restrict__ rinv, const bf16* __restrict__ nw,
+        bf16* __restrict__ mixed) {
+    PDL_LAUNCH; extern __shared__ __align__(16) uint8_t sm[];
+    constexpr int K = Q4_HCR, N = Q4_SD, CT = 8, NTN = N / 128;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int rA = warp * 16 + g, rB = rA + 8;
+    uint8_t* Wsm = sm;                                   // [128][272]
+    uint8_t* Wss = Wsm + 128 * UX4_WS;                   // [128][8]
+    bf16* wsm = reinterpret_cast<bf16*>(Wss + 128 * 8);  // [4 s][32 d]
+    uint8_t* xb0 = reinterpret_cast<uint8_t*>(wsm + 128);
+    constexpr int XB = 64 * UX4_WS + 64 * 8;             // Xq [64][272] + Xs [64][8]
+    bf16* nsm = reinterpret_cast<bf16*>(xb0 + 2 * XB);   // [64 tok][4 s][32 d]
+    float* rsm = reinterpret_cast<float*>(nsm + 64 * 4 * 32);  // [64][4]
+    bf16* osm = reinterpret_cast<bf16*>(rsm + 64 * 4);   // [64][32]
+    const int ntt = (M + 63) / 64, items = NTN * ntt;
+    const int i0 = (int)(((long long)blockIdx.x * items) / gridDim.x), i1 = (int)(((long long)(blockIdx.x + 1) * items) / gridDim.x);
+    if (i0 >= i1) { PDL_WAIT; return; }
+    auto load_w = [&](int nt) {
+        const int nb0 = nt * 128;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int i = tid + j * 256, r = i >> 4, ch = i & 15;
+            cp16(Wsm + r * UX4_WS + ch * 16, W + (size_t)(nb0 + r) * K + ch * 16, true);
+        }
+        if (tid < 64) cp16(Wss + tid * 16, Ws + (size_t)nb0 * (K >> 5) + tid * 16, true);
+        if (tid < 16) { const int s = tid >> 2, pc = tid & 3; cp16(wsm + s * 32 + pc * 8, nw + s * Q4_D + (nb0 >> 2) + pc * 8, true); }
+    };
+    auto load_x = [&](int tt, int b) {
+        uint8_t* xq = xb0 + b * XB; uint8_t* xs = xq + 64 * UX4_WS;
+        const int m0 = tt * 64;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int i = tid + j * 256, tok = i >> 4, ch = i & 15, m = m0 + tok;
+            cp16(xq + tok * UX4_WS + ch * 16, Xq_g + (size_t)(m < M ? m : 0) * K + ch * 16, m < M);
+        }
+        if (tid < 64) { const int m = m0 + tid; cp8(xs + tid * 8, Xs_g + (size_t)(m < M ? m : 0) * 8); }
+    };
+    auto load_h = [&](int nt, int tt) {
+        const int d0 = (nt * 128) >> 2, m0 = tt * 64;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int id = tid + i * 256, tok = id >> 4, s = (id >> 2) & 3, pc = id & 3;
+            const int m = m0 + tok;
+            cp16(nsm + (tok * 4 + s) * 32 + pc * 8, hsrc + (size_t)(m < M ? m : 0) * Q4_SD + s * Q4_D + d0 + pc * 8, m < M);
+        }
+        if (tid < 64) { const int m = m0 + tid; cp16(rsm + tid * 4, rinv + (size_t)(m < M ? m : 0) * 4, m < M); }
+    };
+    int nt = i0 / ntt, tt = i0 % ntt;
+    load_w(nt);
+    cp_commit();
+    PDL_WAIT;
+    load_x(tt, 0);
+    cp_commit();
+    load_h(nt, tt);
+    cp_commit();
+#pragma unroll 1
+    for (int i = i0, k = 0; i < i1; i++, k++) {
+        const int nb0 = nt * 128, m0 = tt * 64;
+        const int ni = i + 1, nnt = ni / ntt, ntt_ = ni % ntt;
+        cp_wait<1>();
+        __syncthreads();
+        if (ni < i1) load_x(ntt_, (k + 1) & 1);
+        cp_commit();
+        const uint8_t* Xq = xb0 + (k & 1) * XB;
+        const uint8_t* Xs = Xq + 64 * UX4_WS;
+        float acc[CT][4];
+#pragma unroll
+        for (int c = 0; c < CT; c++) { acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.f; }
+#pragma unroll
+        for (int it = 0; it < K / 64; it++) {
+            uint32_t sfa = 0u;
+            if (t < 2) { const uint8_t* p = Wss + (t == 0 ? rA : rB) * 8 + 2 * it; sfa = (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+            uint32_t sfb[CT];
+#pragma unroll
+            for (int c = 0; c < CT; c++) {
+                sfb[c] = 0u;
+                if (t == 0) {
+                    const int lm = c * 8 + g;
+                    const uint8_t* p = Xs + lm * 8 + 2 * it;
+                    sfb[c] = (m0 + lm < M) ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | 0x7f7f0000u) : 0x7f7f7f7fu;
+                }
+            }
+#pragma unroll
+            for (int sub = 0; sub < 2; sub++) {
+                const int kb = it * 64 + sub * 32;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(Wsm + rA * UX4_WS + kb + 4 * t);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(Wsm + rB * UX4_WS + kb + 4 * t);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(Wsm + rA * UX4_WS + kb + 16 + 4 * t);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(Wsm + rB * UX4_WS + kb + 16 + 4 * t);
+#pragma unroll
+                for (int c = 0; c < CT; c++) {
+                    const uint8_t* xr = Xq + (c * 8 + g) * UX4_WS + kb;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xr + 4 * t);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xr + 16 + 4 * t);
+                    if (sub == 0) mma_mxf8<0>(acc[c], a0, a1, a2, a3, b0, b1, sfa, sfb[c]);
+                    else mma_mxf8<1>(acc[c], a0, a1, a2, a3, b0, b1, sfa, sfb[c]);
+                }
+            }
+        }
+        cp_wait<1>();
+        __syncthreads();
+        const int n0 = nb0 + warp * 16;
+        const int s_ = g & 3, q = g >> 2;
+#pragma unroll
+        for (int c = 0; c < CT; c++) {
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int dl = warp * 4 + q + 2 * h;
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    const int lm = c * 8 + 2 * t + j, m = m0 + lm;
+                    float term = 0.f;
+                    if (m < M && n0 < N) {
+                        const float u = __bfloat162float(__float2bfloat16_rn(acc[c][2 * h + j]));
+                        const float sg = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + __expf(-u))));
+                        const float hf = __bfloat162float(nsm[(lm * 4 + s_) * 32 + dl]);
+                        const float nf = __bfloat162float(__float2bfloat16_rn(hf * rsm[lm * 4 + s_] * (1.0f + __bfloat162float(wsm[s_ * 32 + dl]))));
+                        term = __bfloat162float(__float2bfloat16_rn(sg * nf));
+                    }
+                    const int base = (lane & ~12);
+                    const float t0 = __shfl_sync(0xffffffffu, term, base), t1 = __shfl_sync(0xffffffffu, term, base + 4);
+                    const float t2 = __shfl_sync(0xffffffffu, term, base + 8), t3 = __shfl_sync(0xffffffffu, term, base + 12);
+                    if (s_ == 0 && m < M && n0 < N) {
+                        float a = 0.f; a += t0; a += t1; a += t2; a += t3;
+                        osm[lm * 32 + dl] = __float2bfloat16_rn(a / 4.0f);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        {
+            const int tok = tid >> 2, pc = tid & 3, om = m0 + tok;
+            if (om < M) *reinterpret_cast<uint4*>(mixed + (size_t)om * Q4_D + (nb0 >> 2) + pc * 8) = *reinterpret_cast<const uint4*>(osm + tok * 32 + pc * 8);
+        }
+        __syncthreads();
+        if (ni < i1) {
+            if (nnt != nt) { cp_wait<0>(); load_w(nnt); cp_commit(); }
+            load_h(nnt, ntt_);
+        }
+        cp_commit();
+        nt = nnt; tt = ntt_;
+    }
+    cp_wait<0>();
+}
