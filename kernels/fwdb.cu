@@ -7274,3 +7274,296 @@ extern "C" __global__ void __launch_bounds__(128) qsa_prep_tree_b(const float* _
     __syncthreads();
     iq[(size_t)r * 512 + hb * 128 + d] = __float2bfloat16_rn(rope128(xn, d, pos, inv_freq));
 }
+
+// ---------------- opt-dec2 FERRITE_GDN_PF bit 1: latency-trimmed lazy FP16 GDN scan (bit-identical to gdn_lazy_scan_k4_h16_b) ----------------
+// Same arithmetic in the same order; only the loads move. The FP16 state and the first pending row of the previous pass (neither
+// is written by an earlier kernel of this pass) are read BEFORE griddepcontrol.wait, so their latency overlaps the predecessor
+// chain, and every row's inputs (k / g / delta of a pending row; q / k / g / beta / v of a current row) are loaded into
+// registers one row ahead, so the per-token loop never waits on a global load. SMEM stays at the original 3.3 KB (a bigger
+// static footprint delayed the early PDL launch in multi-slot passes: the SM had to drain to change its carveout).
+extern "C" __global__ void __launch_bounds__(256, 2) gdn_lazy_scan_h16_pf_b(
+        const bf16* __restrict__ act, const float* __restrict__ qbuf, const float* __restrict__ kbuf,
+        const float* __restrict__ gbuf, const float* __restrict__ bbuf, __half* __restrict__ state, const int* __restrict__ seg,
+        float* __restrict__ dbuf, bf16* __restrict__ ybuf, int verify,
+        const float* __restrict__ pgbuf, const float* __restrict__ pdbuf, const float* __restrict__ pkbuf,
+        const int* __restrict__ pend) {
+    PDL_LAUNCH;
+    const int rowround = verify & 2;
+    const int racefix = verify & 4;
+    __shared__ float s_dl0[32], s_dl1[32];
+    verify &= 1;
+    const int hv = blockIdx.x, hk = hv / GDN_VPK;
+    const int half = blockIdx.y & 1, si = blockIdx.y >> 1;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int j2 = half * 64 + lane * 2;
+    const int k0 = warp * 16;
+    // seg / pend come from this pass's host upload (stream-ordered before the graph), not from a predecessor kernel
+    const int r0 = seg[3 * si], r1 = seg[3 * si + 1], slot = seg[3 * si + 2];
+    __shared__ __align__(16) float qs[128];
+    __shared__ __align__(16) float ks[128];
+    __shared__ float s_red0[8][32], s_red1[8][32];
+    __half* Sg = state + (size_t)slot * GDN_NV * 128 * 128 + (size_t)hv * 128 * 128 + j2;
+    float St0[16], St1[16];
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(Sg + (k0 + i) * 128);
+        const float2 f2 = __half22float2(h2);
+        St0[i] = f2.x; St1[i] = f2.y;
+    }
+    int pr0 = 0, pn = 0;
+    if (pend) { pr0 = pend[2 * slot]; pn = pend[2 * slot + 1]; }
+    // pending-row prefetch registers: k element (tid < 128), g, delta pair
+    float nk = 0.f, ng = 0.f; float2 ndj = make_float2(0.f, 0.f);
+    if (pn > 0) {
+        if (tid < 128) nk = pkbuf[(size_t)pr0 * 2048 + hk * 128 + tid];
+        ng = pgbuf[pr0 * GDN_NV + hv];
+        ndj = *reinterpret_cast<const float2*>(pdbuf + (size_t)pr0 * GDN_VDIM + hv * 128 + j2);
+    }
+    PDL_WAIT;
+    if (pn > 0) {
+        for (int r = pr0; r < pr0 + pn; r++) {
+            if (tid < 128) ks[tid] = nk;
+            const float g = ng;
+            const float2 dj = ndj;
+            if (r + 1 < pr0 + pn) {
+                if (tid < 128) nk = pkbuf[(size_t)(r + 1) * 2048 + hk * 128 + tid];
+                ng = pgbuf[(r + 1) * GDN_NV + hv];
+                ndj = *reinterpret_cast<const float2*>(pdbuf + (size_t)(r + 1) * GDN_VDIM + hv * 128 + j2);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int i4 = 0; i4 < 4; i4++) {
+                const float4 k4 = lds4v(ks + k0 + 4 * i4);
+                St0[4 * i4]     = fmaf(k4.x, dj.x, St0[4 * i4] * g);     St1[4 * i4]     = fmaf(k4.x, dj.y, St1[4 * i4] * g);
+                St0[4 * i4 + 1] = fmaf(k4.y, dj.x, St0[4 * i4 + 1] * g); St1[4 * i4 + 1] = fmaf(k4.y, dj.y, St1[4 * i4 + 1] * g);
+                St0[4 * i4 + 2] = fmaf(k4.z, dj.x, St0[4 * i4 + 2] * g); St1[4 * i4 + 2] = fmaf(k4.z, dj.y, St1[4 * i4 + 2] * g);
+                St0[4 * i4 + 3] = fmaf(k4.w, dj.x, St0[4 * i4 + 3] * g); St1[4 * i4 + 3] = fmaf(k4.w, dj.y, St1[4 * i4 + 3] * g);
+            }
+            if (rowround) {
+#pragma unroll
+                for (int i = 0; i < 16; i++) { const float2 f2 = __half22float2(__floats2half2_rn(St0[i], St1[i])); St0[i] = f2.x; St1[i] = f2.y; }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            *reinterpret_cast<__half2*>(Sg + (k0 + i) * 128) = __floats2half2_rn(St0[i], St1[i]);
+        }
+    }
+    // current-row prefetch registers: q (tid < 128) or k (tid >= 128) element, g, beta, v pair (warp 0)
+    float nqk = 0.f, cg = 0.f, cb = 0.f; float2 cv = make_float2(0.f, 0.f);
+    if (r0 < r1) {
+        nqk = tid < 128 ? qbuf[(size_t)r0 * 2048 + hk * 128 + tid] : kbuf[(size_t)r0 * 2048 + hk * 128 + (tid - 128)];
+        cg = gbuf[r0 * GDN_NV + hv]; cb = bbuf[r0 * GDN_NV + hv];
+        if (warp == 0) {
+            const uint32_t vp = *reinterpret_cast<const uint32_t*>(act + (size_t)r0 * SD + 4096 + hv * 128 + j2);
+            cv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vp));
+        }
+    }
+    for (int r = r0; r < r1; r++) {
+        if (tid < 128) qs[tid] = nqk; else ks[tid - 128] = nqk;
+        const float g = cg, beta = cb;
+        const float vj0 = warp == 0 ? cv.x : 0.f, vj1 = warp == 0 ? cv.y : 0.f;
+        if (r + 1 < r1) {
+            nqk = tid < 128 ? qbuf[(size_t)(r + 1) * 2048 + hk * 128 + tid] : kbuf[(size_t)(r + 1) * 2048 + hk * 128 + (tid - 128)];
+            cg = gbuf[(r + 1) * GDN_NV + hv]; cb = bbuf[(r + 1) * GDN_NV + hv];
+            if (warp == 0) {
+                const uint32_t vp = *reinterpret_cast<const uint32_t*>(act + (size_t)(r + 1) * SD + 4096 + hv * 128 + j2);
+                cv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vp));
+            }
+        }
+        __syncthreads();
+        float kvs0 = 0.f, kvs1 = 0.f;
+#pragma unroll
+        for (int i4 = 0; i4 < 4; i4++) {
+            const float4 k4 = lds4v(ks + k0 + 4 * i4);
+            St0[4 * i4]     *= g; kvs0 = fmaf(St0[4 * i4],     k4.x, kvs0); St1[4 * i4]     *= g; kvs1 = fmaf(St1[4 * i4],     k4.x, kvs1);
+            St0[4 * i4 + 1] *= g; kvs0 = fmaf(St0[4 * i4 + 1], k4.y, kvs0); St1[4 * i4 + 1] *= g; kvs1 = fmaf(St1[4 * i4 + 1], k4.y, kvs1);
+            St0[4 * i4 + 2] *= g; kvs0 = fmaf(St0[4 * i4 + 2], k4.z, kvs0); St1[4 * i4 + 2] *= g; kvs1 = fmaf(St1[4 * i4 + 2], k4.z, kvs1);
+            St0[4 * i4 + 3] *= g; kvs0 = fmaf(St0[4 * i4 + 3], k4.w, kvs0); St1[4 * i4 + 3] *= g; kvs1 = fmaf(St1[4 * i4 + 3], k4.w, kvs1);
+        }
+        s_red0[warp][lane] = kvs0;
+        s_red1[warp][lane] = kvs1;
+        __syncthreads();
+        if (warp == 0) {
+            float tk0 = 0.f, tk1 = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; w++) { tk0 += s_red0[w][lane]; tk1 += s_red1[w][lane]; }
+            const float d0 = (vj0 - tk0) * beta, d1 = (vj1 - tk1) * beta;
+            s_red0[0][lane] = d0; s_red1[0][lane] = d1;
+            s_dl0[lane] = d0; s_dl1[lane] = d1;
+            if (dbuf) *reinterpret_cast<float2*>(dbuf + (size_t)r * GDN_VDIM + hv * 128 + j2) = make_float2(d0, d1);
+        }
+        __syncthreads();
+        const float d0 = racefix ? s_dl0[lane] : s_red0[0][lane], d1 = racefix ? s_dl1[lane] : s_red1[0][lane];
+        float y0 = 0.f, y1 = 0.f;
+#pragma unroll
+        for (int i4 = 0; i4 < 4; i4++) {
+            const float4 k4 = lds4v(ks + k0 + 4 * i4), q4 = lds4v(qs + k0 + 4 * i4);
+            St0[4 * i4]     = fmaf(k4.x, d0, St0[4 * i4]);     y0 = fmaf(St0[4 * i4],     q4.x, y0);
+            St0[4 * i4 + 1] = fmaf(k4.y, d0, St0[4 * i4 + 1]); y0 = fmaf(St0[4 * i4 + 1], q4.y, y0);
+            St0[4 * i4 + 2] = fmaf(k4.z, d0, St0[4 * i4 + 2]); y0 = fmaf(St0[4 * i4 + 2], q4.z, y0);
+            St0[4 * i4 + 3] = fmaf(k4.w, d0, St0[4 * i4 + 3]); y0 = fmaf(St0[4 * i4 + 3], q4.w, y0);
+            St1[4 * i4]     = fmaf(k4.x, d1, St1[4 * i4]);     y1 = fmaf(St1[4 * i4],     q4.x, y1);
+            St1[4 * i4 + 1] = fmaf(k4.y, d1, St1[4 * i4 + 1]); y1 = fmaf(St1[4 * i4 + 1], q4.y, y1);
+            St1[4 * i4 + 2] = fmaf(k4.z, d1, St1[4 * i4 + 2]); y1 = fmaf(St1[4 * i4 + 2], q4.z, y1);
+            St1[4 * i4 + 3] = fmaf(k4.w, d1, St1[4 * i4 + 3]); y1 = fmaf(St1[4 * i4 + 3], q4.w, y1);
+        }
+        s_red0[warp][lane] = y0;
+        s_red1[warp][lane] = y1;
+        __syncthreads();
+        if (warp == 0) {
+            float ty0 = 0.f, ty1 = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; w++) { ty0 += s_red0[w][lane]; ty1 += s_red1[w][lane]; }
+            *reinterpret_cast<uint32_t*>(ybuf + (size_t)r * GDN_VDIM + hv * 128 + j2) = pk2(ty0, ty1);
+        }
+        if (rowround && r + 1 < r1) {
+#pragma unroll
+            for (int i = 0; i < 16; i++) { const float2 f2 = __half22float2(__floats2half2_rn(St0[i], St1[i])); St0[i] = f2.x; St1[i] = f2.y; }
+        }
+        __syncthreads();
+    }
+    if (!verify) {
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            *reinterpret_cast<__half2*>(Sg + (k0 + i) * 128) = __floats2half2_rn(St0[i], St1[i]);
+        }
+    }
+}
+// opt-dec2 FERRITE_GDN_PF bit 2: gdn_conv_v4_b with the conv weights and the slot's conv state read before griddepcontrol.wait
+// (neither is written by an earlier kernel of this pass) and every row of a short segment (<= 8) loaded in one batch after it.
+// 64-thread blocks (grid (SD/256, nseg)) spread the rows over more SMs. Per-channel arithmetic identical -> bit-identical.
+extern "C" __global__ void __launch_bounds__(64) gdn_conv_v4_pf_b(const bf16* __restrict__ P, bf16* __restrict__ cstate, const bf16* __restrict__ cw,
+        bf16* __restrict__ act, const int* __restrict__ seg, bf16* __restrict__ curb, int verify) {
+    PDL_LAUNCH;
+    const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int r0 = seg[3 * blockIdx.y], r1 = seg[3 * blockIdx.y + 1], slot = seg[3 * blockIdx.y + 2];
+    bf16* st = cstate + (size_t)slot * 3 * SD;
+    auto unp4 = [](uint2 v, float* f) {
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+        const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+        f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
+    };
+    auto pck4 = [](const float* f) -> uint2 {
+        const __nv_bfloat162 a = __floats2bfloat162_rn(f[0], f[1]);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(f[2], f[3]);
+        return make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+    };
+    const bool on = c < SD;
+    uint4 wa = make_uint4(0, 0, 0, 0), wb = wa;
+    uint2 s0 = make_uint2(0, 0), s1 = s0, s2 = s0;
+    if (on) {
+        wa = *reinterpret_cast<const uint4*>(cw + c * 4); wb = *reinterpret_cast<const uint4*>(cw + c * 4 + 8);
+        s0 = *reinterpret_cast<const uint2*>(st + c); s1 = *reinterpret_cast<const uint2*>(st + SD + c); s2 = *reinterpret_cast<const uint2*>(st + 2 * SD + c);
+    }
+    PDL_WAIT;
+    if (!on) return;
+    float w[16];
+    unp4(make_uint2(wa.x, wa.y), w); unp4(make_uint2(wa.z, wa.w), w + 4);
+    unp4(make_uint2(wb.x, wb.y), w + 8); unp4(make_uint2(wb.z, wb.w), w + 12);
+    float x0[4], x1[4], x2[4];
+    unp4(s0, x0); unp4(s1, x1); unp4(s2, x2);
+    const int nr = r1 - r0;
+    auto row = [&](int r, uint2 raw) {
+        float cur[4], o[4];
+        unp4(raw, cur);
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            float acc = w[4 * e] * x0[e];
+            acc += w[4 * e + 1] * x1[e];
+            acc += w[4 * e + 2] * x2[e];
+            acc += w[4 * e + 3] * cur[e];
+            o[e] = acc / (1.0f + expf(-acc));
+            x0[e] = x1[e]; x1[e] = x2[e]; x2[e] = cur[e];
+        }
+        *reinterpret_cast<uint2*>(act + (size_t)r * SD + c) = pck4(o);
+        if (curb) *reinterpret_cast<uint2*>(curb + (size_t)r * SD + c) = raw;
+    };
+    if (nr <= 8) {
+        uint2 pre[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) if (i < nr) pre[i] = *reinterpret_cast<const uint2*>(P + (size_t)(r0 + i) * SD + c);
+#pragma unroll
+        for (int i = 0; i < 8; i++) if (i < nr) row(r0 + i, pre[i]);
+    } else {
+        for (int r = r0; r < r1; r++) row(r, *reinterpret_cast<const uint2*>(P + (size_t)r * SD + c));
+    }
+    if (!verify) {
+        *reinterpret_cast<uint2*>(st + c) = pck4(x0);
+        *reinterpret_cast<uint2*>(st + SD + c) = pck4(x1);
+        *reinterpret_cast<uint2*>(st + 2 * SD + c) = pck4(x2);
+    }
+}
+// opt-dec2 FERRITE_HCWB_PF=1: hc_wb_norm_s4_b with every input of the thread loaded in one batch before the arithmetic (the MoE
+// combine's 9 slot loads per element were a chain of dependent-latency L2 round trips: 36 per thread) and the norm weights read
+// before griddepcontrol.wait. Arithmetic and its order are unchanged -> bit-identical.
+extern "C" __global__ void __launch_bounds__(512) hc_wb_norm_s4p_b(bf16* __restrict__ h, const bf16* __restrict__ branch_bf,
+        const float* __restrict__ slots, const float* __restrict__ wts, int nslots, const float* __restrict__ inj,
+        const bf16* __restrict__ sb, const bf16* __restrict__ sd_bf, const bf16* __restrict__ nw, bf16* __restrict__ normed) {
+    PDL_LAUNCH;
+    const int s = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
+    const size_t base = (size_t)r * SD + (size_t)s * D;
+    float nwv[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) nwv[k] = ld(nw + (size_t)s * D + tid + k * 512);
+    PDL_WAIT;
+    const float injs = inj[r * 4 + s];
+    float hin[4], b[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) hin[k] = ld(h + base + tid + k * 512);
+    if (branch_bf) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) b[k] = ld(branch_bf + (size_t)r * D + tid + k * 512);
+    } else if (nslots == MOE_NSLOTS) {
+        float v[4][MOE_NSLOTS], wv[MOE_NSLOTS];
+#pragma unroll
+        for (int j = 0; j < MOE_NSLOTS; j++) wv[j] = wts[r * MOE_NSLOTS + j];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int d = tid + k * 512;
+#pragma unroll
+            for (int j = 0; j < MOE_NSLOTS; j++) {
+                if (sb && j < MOE_TOPK) v[k][j] = ld(sb + ((size_t)r * MOE_TOPK + j) * D + d);
+                else if (sd_bf && j == MOE_TOPK) v[k][j] = ld(sd_bf + (size_t)r * D + d);
+                else v[k][j] = bfr(slots[((size_t)r * MOE_NSLOTS + j) * D + d]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < MOE_NSLOTS; j++) a += v[k][j] * wv[j];
+            b[k] = bfr(a);
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int d = tid + k * 512;
+            float a = 0.f;
+            for (int j = 0; j < nslots; j++) {
+                float v;
+                if (sb && j < MOE_TOPK) v = ld(sb + ((size_t)r * MOE_TOPK + j) * D + d);
+                else if (sd_bf && j == MOE_TOPK) v = ld(sd_bf + (size_t)r * D + d);
+                else v = bfr(slots[((size_t)r * MOE_NSLOTS + j) * D + d]);
+                a += v * wts[r * MOE_NSLOTS + j];
+            }
+            b[k] = bfr(a);
+        }
+    }
+    float vals[4], ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int d = tid + k * 512;
+        const float hv = bfr(hin[k] + bfr(b[k] * injs));
+        h[base + d] = __float2bfloat16_rn(hv);
+        vals[k] = hv;
+        ss += hv * hv;
+    }
+    const float rinv = 1.0f / sqrtf(block_sum(ss) / D + 1e-6f);
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int d = tid + k * 512;
+        normed[base + d] = __float2bfloat16_rn(vals[k] * rinv * (1.0f + nwv[k]));
+    }
+}

@@ -32,6 +32,11 @@ __device__ __forceinline__ uint4 ldw16(const void* p) {
 // for the rest of its CTA's weight slab, so the DRAM streams it while the predecessor chain (latency-bound kernels) still runs.
 // Prefetch has no effect on results. bit 1: coal dense/multi (mix_out, hcr_down, shared down, head).
 __device__ int g_pf = 0;
+// opt-dec2 FERRITE_SFF_TRACE (measurement only): per-launch per-CTA globaltimer stamps of the fused expert kernel
+__device__ unsigned long long* g_sfftr = nullptr;
+__device__ int g_sfftr_n = 0;
+__device__ __forceinline__ unsigned long long gtime() { unsigned long long t; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ void sfftr(int k) { if (g_sfftr) { const int n = *(volatile int*)&g_sfftr_n; if (n < 64) g_sfftr[((size_t)n * 64 + blockIdx.x) * 8 + k] = gtime(); } }
 __device__ __forceinline__ void pf_l2(const void* p, uint32_t bytes) {
     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(bytes) : "memory");
 }
@@ -3446,7 +3451,7 @@ extern "C" __global__ void __launch_bounds__(64, 5) tc_csm_fp4_multi_c2(const Mu
 // - Bit-identical K-summation order to warp_tile<FMT, 32> across CT=1, 2, 4 -> 100% test-rowseq row-invariant!
 // - Only 16.5-18 KiB SMEM -> 5 CTAs/SM occupancy, PDL weight-prefetch overlap!
 // ============================================================================================================
-template <int FMT, int CT>
+template <int FMT, int CT, int XB = 0>
 __device__ __forceinline__ void tc_coal_dense_blk(
         uint8_t* sm, const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, float ws2,
         const bf16* __restrict__ X, int ldx, float* __restrict__ Y, int ldy,
@@ -3530,6 +3535,26 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                     a[s][2] = e4m3x2bf(ca[s] >> 16, sA);     a[s][3] = e4m3x2bf(cb[s] >> 16, sB);
                 }
                 const int kb_h = kb + 64 * hb + 16 * t;
+                if constexpr (XB != 0) { // opt-dec2 FERRITE_COAL_XB: every token tile's X loads issued before the mma chain
+                    uint4 xA[CT], xB[CT];
+#pragma unroll
+                    for (int c = 0; c < CT; c++) {
+                        xA[c] = make_uint4(0u, 0u, 0u, 0u); xB[c] = xA[c];
+                        if (xc[c]) {
+                            const bf16* pp = xc[c] + kb_h;
+                            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xA[c].x), "=r"(xA[c].y), "=r"(xA[c].z), "=r"(xA[c].w) : "l"(pp));
+                            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xB[c].x), "=r"(xB[c].y), "=r"(xB[c].z), "=r"(xB[c].w) : "l"(pp + 8));
+                        }
+                    }
+#pragma unroll
+                    for (int c = 0; c < CT; c++) {
+                        if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
+                        mma16816(acc[c], a[0][0], a[0][1], a[0][2], a[0][3], xA[c].x, xA[c].y);
+                        mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], xA[c].z, xA[c].w);
+                        mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], xB[c].x, xB[c].y);
+                        mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], xB[c].z, xB[c].w);
+                    }
+                } else {
 #pragma unroll
                 for (int c = 0; c < CT; c++) {
                     if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
@@ -3543,6 +3568,7 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                     mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], x0.z, x0.w);
                     mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], x1.x, x1.y);
                     mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], x1.z, x1.w);
+                }
                 }
             }
         } else if constexpr (FMT == 1) {
@@ -3567,6 +3593,26 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                     a[2][2] = hmul2u(fp4x2(w1 >> 8), sA);  a[2][3] = hmul2u(fp4x2(v1 >> 8), sB);
                     a[3][0] = hmul2u(fp4x2(w1 >> 16), sA); a[3][1] = hmul2u(fp4x2(v1 >> 16), sB);
                     a[3][2] = hmul2u(fp4x2(w1 >> 24), sA); a[3][3] = hmul2u(fp4x2(v1 >> 24), sB);
+                    if constexpr (XB != 0) { // opt-dec2 FERRITE_COAL_XB: every token tile's X loads issued before the mma chain
+                        uint4 xA[CT], xB[CT];
+#pragma unroll
+                        for (int c = 0; c < CT; c++) {
+                            xA[c] = make_uint4(0u, 0u, 0u, 0u); xB[c] = xA[c];
+                            if (xc[c]) {
+                                const bf16* pp = xc[c] + kb_h + 16 * grp;
+                                asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xA[c].x), "=r"(xA[c].y), "=r"(xA[c].z), "=r"(xA[c].w) : "l"(pp));
+                                asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xB[c].x), "=r"(xB[c].y), "=r"(xB[c].z), "=r"(xB[c].w) : "l"(pp + 8));
+                            }
+                        }
+#pragma unroll
+                        for (int c = 0; c < CT; c++) {
+                            if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
+                            mma16816(acc[c], a[0][0], a[0][1], a[0][2], a[0][3], xA[c].x, xA[c].y);
+                            mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], xA[c].z, xA[c].w);
+                            mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], xB[c].x, xB[c].y);
+                            mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], xB[c].z, xB[c].w);
+                        }
+                    } else {
 #pragma unroll
                     for (int c = 0; c < CT; c++) {
                         if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
@@ -3580,6 +3626,7 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                         mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], x0.z, x0.w);
                         mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], x1.x, x1.y);
                         mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], x1.z, x1.w);
+                    }
                     }
                 }
             }
@@ -3612,6 +3659,26 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                         a[2][2] = dual2x2_ps(ww >> 20, loA, hiA); a[2][3] = dual2x2_ps(vv >> 20, loB, hiB);
                         a[3][0] = dual2x2_ps(ww >> 24, loA, hiA); a[3][1] = dual2x2_ps(vv >> 24, loB, hiB);
                         a[3][2] = dual2x2_ps(ww >> 28, loA, hiA); a[3][3] = dual2x2_ps(vv >> 28, loB, hiB);
+                        if constexpr (XB != 0) { // opt-dec2 FERRITE_COAL_XB: every token tile's X loads issued before the mma chain
+                            uint4 xA[CT], xB[CT];
+#pragma unroll
+                            for (int c = 0; c < CT; c++) {
+                                xA[c] = make_uint4(0u, 0u, 0u, 0u); xB[c] = xA[c];
+                                if (xc[c]) {
+                                    const bf16* pp = xc[c] + kb_h + 32 * grp + 16 * sub;
+                                    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xA[c].x), "=r"(xA[c].y), "=r"(xA[c].z), "=r"(xA[c].w) : "l"(pp));
+                                    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xB[c].x), "=r"(xB[c].y), "=r"(xB[c].z), "=r"(xB[c].w) : "l"(pp + 8));
+                                }
+                            }
+#pragma unroll
+                            for (int c = 0; c < CT; c++) {
+                                if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
+                                mma16816(acc[c], a[0][0], a[0][1], a[0][2], a[0][3], xA[c].x, xA[c].y);
+                                mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], xA[c].z, xA[c].w);
+                                mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], xB[c].x, xB[c].y);
+                                mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], xB[c].z, xB[c].w);
+                            }
+                        } else {
 #pragma unroll
                         for (int c = 0; c < CT; c++) {
                             if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
@@ -3626,6 +3693,7 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                             mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], x1.x, x1.y);
                             mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], x1.z, x1.w);
                         }
+                        }
                     }
                 }
             }
@@ -3636,6 +3704,20 @@ __device__ __forceinline__ void tc_coal_dense_blk(
                 const uint4 wb = *reinterpret_cast<const uint4*>(Wsm + rB * 128 + (((4 * hb + t) ^ g) << 4));
                 const int kb_h = kb + 32 * hb + 8 * t;
 #pragma unroll
+                if constexpr (XB != 0) {
+                    uint4 xA[CT];
+#pragma unroll
+                    for (int c = 0; c < CT; c++) {
+                        xA[c] = make_uint4(0u, 0u, 0u, 0u);
+                        if (xc[c]) asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xA[c].x), "=r"(xA[c].y), "=r"(xA[c].z), "=r"(xA[c].w) : "l"(xc[c] + kb_h));
+                    }
+#pragma unroll
+                    for (int c = 0; c < CT; c++) {
+                        if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
+                        mma16816(acc[c], wa.x, wb.x, wa.y, wb.y, xA[c].x, xA[c].y);
+                        mma16816(acc[c], wa.z, wb.z, wa.w, wb.w, xA[c].z, xA[c].w);
+                    }
+                } else
                 for (int c = 0; c < CT; c++) {
                     if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
                     uint4 x0 = make_uint4(0u, 0u, 0u, 0u);
@@ -3679,24 +3761,35 @@ TCCD(0, 1, 5) TCCD(0, 2, 5) TCCD(0, 4, 4)
 TCCD(1, 1, 5) TCCD(1, 2, 5) TCCD(1, 4, 4)
 TCCD(3, 1, 5) TCCD(3, 2, 5) TCCD(3, 4, 4)
 TCCD(4, 1, 5) TCCD(4, 2, 5) TCCD(4, 4, 4)
+// opt-dec2 FERRITE_COAL_XB=1: same kernels with the token tiles' X loads batched ahead of the mma chain (bit-identical)
+#define TCCDX(FMT, CT, OCC) extern "C" __global__ void __launch_bounds__(128, OCC) tc_coal_dense_xb_f##FMT##_c##CT( \
+        const uint8_t* W, const uint8_t* Ws, float ws2, const bf16* X, int ldx, float* Y, int ldy, int N, int K, int M) { \
+    PDL_LAUNCH; \
+    constexpr int SB_ = (FMT == 1 || FMT == 4) ? (64 * 16) : ((FMT == 3) ? (64 * 4) : 0); \
+    __shared__ __align__(16) uint8_t sm[2 * (64 * 128 + SB_)]; \
+    tc_coal_dense_blk<FMT, CT, 1>(sm, W, Ws, ws2, X, ldx, Y, ldy, N, K, M, blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z); }
+TCCDX(0, 2, 5) TCCDX(0, 4, 4) TCCDX(1, 2, 5) TCCDX(1, 4, 4) TCCDX(3, 2, 5) TCCDX(3, 4, 4) TCCDX(4, 2, 5) TCCDX(4, 4, 4)
 
-template <int CT>
+template <int CT, int XB = 0>
 __device__ __forceinline__ void tc_coal_multi_mix_impl(const MultiArgs& a, const bf16* __restrict__ X, int ldx, int K, int M) {
     __shared__ __align__(16) uint8_t sm[2 * (64 * 128 + 64 * 16)];
     int i = 0;
     while (i + 1 < a.nmat && (int)blockIdx.x >= a.m[i + 1].b0) i++;
     const MultiMat& mm = a.m[i];
     const int local = blockIdx.x - mm.b0, nb = (mm.n + 63) / 64;
-    if (mm.fmt == 0) tc_coal_dense_blk<0, CT>(sm, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, blockIdx.y, local / nb, mm.ks);
-    else if (mm.fmt == 1) tc_coal_dense_blk<1, CT>(sm, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, blockIdx.y, local / nb, mm.ks);
-    else tc_coal_dense_blk<3, CT>(sm, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, blockIdx.y, local / nb, mm.ks);
+    if (mm.fmt == 0) tc_coal_dense_blk<0, CT, XB>(sm, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, blockIdx.y, local / nb, mm.ks);
+    else if (mm.fmt == 1) tc_coal_dense_blk<1, CT, XB>(sm, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, blockIdx.y, local / nb, mm.ks);
+    else tc_coal_dense_blk<3, CT, XB>(sm, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, blockIdx.y, local / nb, mm.ks);
 }
 #define TCCM(CT, OCC) extern "C" __global__ void __launch_bounds__(128, OCC) tc_coal_multi_mix_c##CT(const MultiArgs a, const bf16* X, int ldx, int K, int M) { \
     PDL_LAUNCH; tc_coal_multi_mix_impl<CT>(a, X, ldx, K, M); }
 TCCM(1, 5) TCCM(2, 5) TCCM(4, 4)
+#define TCCMX(CT, OCC) extern "C" __global__ void __launch_bounds__(128, OCC) tc_coal_multi_mix_xb_c##CT(const MultiArgs a, const bf16* X, int ldx, int K, int M) { \
+    PDL_LAUNCH; tc_coal_multi_mix_impl<CT, 1>(a, X, ldx, K, M); }
+TCCMX(2, 5) TCCMX(4, 4)
 
 // 128B-Coalesced SMEM-Staged BF16-MMA fused HC upmix (N=8192, K=256 MXFP8, bit-identical to tc_upmix_f3_c{1,2,4})!
-template <int CT>
+template <int CT, int XB = 0>
 __device__ __forceinline__ void tc_coal_upmix_f3_impl(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, const bf16* __restrict__ X, int M,
         const bf16* __restrict__ normed, bf16* __restrict__ mixed) {
@@ -3749,6 +3842,26 @@ __device__ __forceinline__ void tc_coal_upmix_f3_impl(
                 a[s][2] = e4m3x2bf(ca[s] >> 16, sA);     a[s][3] = e4m3x2bf(cb[s] >> 16, sB);
             }
             const int kb_h = kb + 64 * hb + 16 * t;
+            if constexpr (XB != 0) { // opt-dec2 FERRITE_COAL_XB: every token tile's X loads issued before the mma chain
+                uint4 xA[CT], xB[CT];
+#pragma unroll
+                for (int c = 0; c < CT; c++) {
+                    xA[c] = make_uint4(0u, 0u, 0u, 0u); xB[c] = xA[c];
+                    if (xc[c]) {
+                        const bf16* pp = xc[c] + kb_h;
+                        asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xA[c].x), "=r"(xA[c].y), "=r"(xA[c].z), "=r"(xA[c].w) : "l"(pp));
+                        asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xB[c].x), "=r"(xB[c].y), "=r"(xB[c].z), "=r"(xB[c].w) : "l"(pp + 8));
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < CT; c++) {
+                    if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
+                    mma16816(acc[c], a[0][0], a[0][1], a[0][2], a[0][3], xA[c].x, xA[c].y);
+                    mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], xA[c].z, xA[c].w);
+                    mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], xB[c].x, xB[c].y);
+                    mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], xB[c].z, xB[c].w);
+                }
+            } else {
 #pragma unroll
             for (int c = 0; c < CT; c++) {
                 if (CT > 1 && !__any_sync(0xffffffffu, xc[c] != nullptr)) continue;
@@ -3762,6 +3875,7 @@ __device__ __forceinline__ void tc_coal_upmix_f3_impl(
                 mma16816(acc[c], a[1][0], a[1][1], a[1][2], a[1][3], x0.z, x0.w);
                 mma16816(acc[c], a[2][0], a[2][1], a[2][2], a[2][3], x1.x, x1.y);
                 mma16816(acc[c], a[3][0], a[3][1], a[3][2], a[3][3], x1.z, x1.w);
+            }
             }
         }
     }
@@ -3795,6 +3909,10 @@ __device__ __forceinline__ void tc_coal_upmix_f3_impl(
         const uint8_t* W, const uint8_t* Ws, const bf16* X, int M, const bf16* normed, bf16* mixed) { \
     PDL_LAUNCH; tc_coal_upmix_f3_impl<CT>(W, Ws, X, M, normed, mixed); }
 TCCU(1, 5) TCCU(2, 5) TCCU(4, 4)
+#define TCCUX(CT, OCC) extern "C" __global__ void __launch_bounds__(128, OCC) tc_coal_upmix_xb_f3_c##CT( \
+        const uint8_t* W, const uint8_t* Ws, const bf16* X, int M, const bf16* normed, bf16* mixed) { \
+    PDL_LAUNCH; tc_coal_upmix_f3_impl<CT, 1>(W, Ws, X, M, normed, mixed); }
+TCCUX(2, 5) TCCUX(4, 4)
 
 // ============================================================================================================
 // Native H32-SF4D (2.375 bpw SF4D-32 & 2.625 bpw SF4D-64) Warp-Register LUT Fused MoE Decode & Tensor-Core Prefill
@@ -4644,6 +4762,7 @@ __device__ __forceinline__ void sfp_cbar() { asm volatile("bar.sync 1, 256;" :::
 // are staged too (one 1 KB copy per token, 1040 B stride = conflict-free 16 B loads): dn has little math per step, so the
 // per-step L2 latency of loading X from global capped it at 150-185 GB/s for M >= 16; token tiles 1..3 (rare) still
 // load from global one step ahead.
+constexpr int SFP_GU_RS = 656, SFP_GU_CODE = 64 * SFP_GU_RS, SFP_GU_SLOT = SFP_GU_CODE + 2048;
 constexpr int SFP_META = 40, SFP_DN_CODE = 128 * 160, SFP_DN_XOFF = SFP_DN_CODE + 1024, SFP_DN_XRS = 1040;
 __host__ __device__ constexpr int sfp_dn_slot(int xs) { return SFP_DN_XOFF + xs * 8 * SFP_DN_XRS; }
 __host__ __device__ constexpr int sfp_dn_smem(int ns, int xs) { return 8192 + ns * sfp_dn_slot(xs) + ns * SFP_META * 4 + 2 * ns * 8; }
@@ -4652,33 +4771,63 @@ __device__ __forceinline__ uint4 sff_ldx(const void* p) { // eact written by thi
     asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
     return r;
 }
+// opt-dec2 FERRITE_SFF=3: next unit of the dynamic (work-stealing) schedule; lane 0 of the producer warp draws, broadcasts
+__device__ __forceinline__ int sff_next(int* ctr, int P, int lane) { int v = 0; if (lane == 0) v = P + atomicAdd(ctr, 1); return __shfl_sync(0xffffffffu, v, 0); }
 __device__ __forceinline__ int sff_ld_acq(const int* p) { int v; asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 template <int NT, int NSLOT, int XS, int FU = 0>
 __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const int* __restrict__ ent, const int* __restrict__ nexp,
-        const int* __restrict__ prs, const bf16* __restrict__ X, float* __restrict__ Y, int bfo, int* __restrict__ done = nullptr) {
+        const int* __restrict__ prs, const bf16* __restrict__ X, float* __restrict__ Y, int bfo, int* __restrict__ done = nullptr, const int i0 = 0, const int v0 = 0) {
     extern __shared__ __align__(128) uint8_t sfp_sm[];
-    constexpr int SLOT = sfp_dn_slot(XS);
+    // FU == 2 (opt-dec2 FERRITE_SFF=2): continue in the gate/up ring (2 slots of SFP_GU_SLOT) without re-initialising it;
+    // i0 = units this CTA already pushed through the ring in the gate/up phase.
+    constexpr int SLOT = FU >= 2 ? SFP_GU_SLOT : sfp_dn_slot(XS);
+    static_assert(FU < 2 || (NSLOT == 2 && sfp_dn_slot(XS) <= SFP_GU_SLOT), "unified ring");
     uint32_t* s_lut = reinterpret_cast<uint32_t*>(sfp_sm);
     int* s_meta = reinterpret_cast<int*>(sfp_sm + 8192 + NSLOT * SLOT); // per slot: [0] nc, [1] wd bits, [8..39] prs
     const uint32_t sb = (uint32_t)__cvta_generic_to_shared(sfp_sm);
     const uint32_t slot0 = sb + 8192, bar0 = sb + 8192 + NSLOT * SLOT + NSLOT * SFP_META * 4; // full[ns], empty[ns]
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int P = gridDim.x;
+    if constexpr (FU < 2) {
     if (tid < NSLOT) { sfp_mb_init(bar0 + 8 * tid, 32); sfp_mb_init(bar0 + 8 * (NSLOT + tid), 8); }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     sfk_load_lut(s_lut, tid, 288);
     __syncthreads();
     PDL_WAIT; // setup above overlaps the predecessor's tail; routing and eact are read only after it completed
+    }
     const int U = *nexp * 16;
     if (warp == 8) { // producer
-        int i = 0;
-        for (int u = blockIdx.x; u < U; u += P, i++) {
+        int i = i0;
+        // FU 3: v = position in the shared gu|dn unit sequence (dn unit u = v - U), drawn dynamically; others: static stride
+        for (int v = FU == 3 ? v0 : U + blockIdx.x; v < 2 * U; i++, v = FU == 3 ? sff_next(done + 1022, P, lane) : v + P) {
+            const int u = v - U;
             const int slot = i % NSLOT;
             if (i >= NSLOT) sfp_wait(bar0 + 8 * (NSLOT + slot), ((i / NSLOT) & 1) ^ 1);
             const int ei = u >> 4, rb = u & 15;
+            if constexpr (FU >= 2) {
+                if (FU == 3 && lane == 0) s_meta[slot * SFP_META + 3] = v;
+                // weights do not depend on the gate/up phase: stream them first, then wait for entry ei's eact rows
+                const int e = ent[3 * ei], start = ent[3 * ei + 1], cnt = min(ent[3 * ei + 2], NT * 8);
+                const ExpPtr* E = ep + e;
+                int* m = s_meta + slot * SFP_META;
+                const int p = lane < cnt ? prs[start + lane] : 0;
+                if (lane < cnt) m[8 + lane] = p;
+                if (lane == 0) { m[0] = cnt; m[1] = __float_as_int(E->wd); }
+                const int nx = XS ? min(cnt, 8) : 0;
+                const uint32_t fb = bar0 + 8 * slot, dst = slot0 + slot * SLOT;
+                if (lane == 0) sfp_arrive_tx(fb, SFP_DN_CODE + 1024 + 1024 * nx); else sfp_arrive(fb);
+                __syncwarp();
+                if (lane == 0) sfp_bulk(dst, E->dc + (size_t)rb * 128 * 160, SFP_DN_CODE, fb);
+                if (lane == 1) sfp_bulk(dst + SFP_DN_CODE, E->ds + (size_t)rb * 128 * 8, 1024, fb);
+                if (lane == 0) { while (sff_ld_acq(done + ei) < 16) { } if (i == i0) sfftr(6); }
+                __syncwarp();
+                asm volatile("fence.proxy.async.global;" ::: "memory");
+                if (lane < nx) sfp_bulk(dst + SFP_DN_XOFF + lane * SFP_DN_XRS, X + (size_t)(p / Q4_TOPK) * Q4_ACT_TOT + (p % Q4_TOPK) * Q4_MOE_I, 1024, fb);
+                continue;
+            }
             if constexpr (FU != 0) {
                 // fused: this unit's eact rows come from the 16 gu units of entry ei, possibly on other CTAs
-                if (lane == 0) { while (sff_ld_acq(done + ei) < 16) { } }
+                if (lane == 0) { while (sff_ld_acq(done + ei) < 16) { } if (i == 0) sfftr(6); }
                 __syncwarp();
                 asm volatile("fence.proxy.async.global;" ::: "memory");
             }
@@ -4696,16 +4845,25 @@ __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const
             if (lane == 1) sfp_bulk(dst + SFP_DN_CODE, E->ds + (size_t)rb * 128 * 8, 1024, fb);
             if (lane < nx) sfp_bulk(dst + SFP_DN_XOFF + lane * SFP_DN_XRS, X + (size_t)(p / Q4_TOPK) * Q4_ACT_TOT + (p % Q4_TOPK) * Q4_MOE_I, 1024, fb);
         }
+        if constexpr (FU == 3) { // end-of-work sentinel for the consumers
+            const int slot = i % NSLOT;
+            if (i >= NSLOT) sfp_wait(bar0 + 8 * (NSLOT + slot), ((i / NSLOT) & 1) ^ 1);
+            if (lane == 0) s_meta[slot * SFP_META + 3] = -1;
+            __syncwarp();
+            sfp_arrive(bar0 + 8 * slot);
+        }
         return;
     }
     const int g = lane >> 2, t = lane & 3;
     const uint32_t lut = (uint32_t)__cvta_generic_to_shared(s_lut) + 8u * (lane & 15);
     const uint32_t sel = (uint32_t)t | ((uint32_t)(t + 4) << 4);
-    int i = 0;
-    for (int u = blockIdx.x; u < U; u += P, i++) {
+    int i = i0;
+    for (int u = FU == 3 ? 0 : blockIdx.x; FU == 3 || u < U; u += P, i++) {
         const int slot = i % NSLOT;
         sfp_wait(bar0 + 8 * slot, (i / NSLOT) & 1);
+        if (FU && i == i0 && tid == 0) sfftr(4);
         const int* m = s_meta + slot * SFP_META;
+        if constexpr (FU == 3) { const int v = m[3]; if (v < 0) break; u = v - U; }
         const int nc = m[0];
         const float sc_d = __int_as_float(m[1]);
         const int ntv = (nc + 7) >> 3;
@@ -4805,11 +4963,14 @@ __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const
     if constexpr (FU != 0) {
         // last CTA out resets the per-entry counters for the next launch (all spins of this launch are over by then)
         sfp_cbar();
+        if (tid == 0) sfftr(5);
         if (tid == 0) {
             __threadfence();
             if (atomicAdd(done + 1023, 1) == (int)gridDim.x - 1) {
+                if (g_sfftr) g_sfftr_n++;
                 const int ne = *nexp;
                 for (int k = 0; k < ne; k++) done[k] = 0;
+                done[1022] = 0;
                 done[1023] = 0;
                 __threadfence();
             }
@@ -4822,11 +4983,10 @@ __device__ __forceinline__ void sfp_dn_impl(const ExpPtr* __restrict__ ep, const
 SFP_DN(1, 3, 1, ) SFP_DN(2, 3, 1, ) SFP_DN(3, 3, 1, ) SFP_DN(4, 3, 1, )
 
 // ---- gate+up: unit = (entry, 32-row block) = 32 gate + 32 up rows x 640 B + 2 KB scales; row r at r * 656 ----
-constexpr int SFP_GU_RS = 656, SFP_GU_CODE = 64 * SFP_GU_RS, SFP_GU_SLOT = SFP_GU_CODE + 2048;
 __host__ __device__ constexpr int sfp_gu_smem(int ns) { return 8192 + ns * SFP_GU_SLOT + ns * SFP_META * 4 + 2 * ns * 8; }
 template <int NT, int NSLOT, int FU = 0>
 __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const int* __restrict__ ent, const int* __restrict__ nexp,
-        const int* __restrict__ prs, const bf16* __restrict__ X, bf16* __restrict__ eact, int* __restrict__ done = nullptr) {
+        const int* __restrict__ prs, const bf16* __restrict__ X, bf16* __restrict__ eact, int* __restrict__ done = nullptr, int* st = nullptr) {
     extern __shared__ __align__(128) uint8_t sfp_sm[];
     static_assert(8 * 2 * NT * 16 * 8 * 4 <= SFP_GU_SLOT, "reduction buffer must fit a slot");
     uint32_t* s_lut = reinterpret_cast<uint32_t*>(sfp_sm);
@@ -4840,14 +5000,17 @@ __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     sfk_load_lut(s_lut, tid, 288);
     __syncthreads();
-    PDL_WAIT; // setup above overlaps the predecessor's tail; routing is read only after it completed
+    PDL_WAIT; if (FU && tid == 0) sfftr(1); // (trace)
+    // // setup above overlaps the predecessor's tail; routing is read only after it completed
     const int U = *nexp * 16;
     if (warp == 8) { // producer
         int i = 0;
-        for (int u = blockIdx.x; u < U; u += P, i++) {
+        int u = blockIdx.x;
+        for (; u < U; i++, u = FU == 3 ? sff_next(done + 1022, P, lane) : u + P) {
             const int slot = i % NSLOT;
             if (i >= NSLOT) sfp_wait(bar0 + 8 * (NSLOT + slot), ((i / NSLOT) & 1) ^ 1);
             const int ei = u >> 4, rb = u & 15;
+            if (FU == 3 && lane == 0) s_meta[slot * SFP_META + 3] = u;
             const int e = ent[3 * ei], start = ent[3 * ei + 1], cnt = min(ent[3 * ei + 2], NT * 8);
             const ExpPtr* E = ep + e;
             const uint8_t* gc = E->gc + (size_t)rb * 32 * ROWB;
@@ -4863,16 +5026,19 @@ __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const
             if (lane == 0) sfp_bulk(dst + SFP_GU_CODE, E->gs + (size_t)rb * 32 * 32, 1024, fb);
             if (lane == 1) sfp_bulk(dst + SFP_GU_CODE + 1024, E->us + (size_t)rb * 32 * 32, 1024, fb);
         }
+        if constexpr (FU == 3) { st[0] = u; st[1] = i; }
         if constexpr (FU == 0) return;
     } else {
     const int g = lane >> 2, t = lane & 3, kq = warp >> 1, rh = warp & 1;
     const uint32_t lut = (uint32_t)__cvta_generic_to_shared(s_lut) + 8u * (lane & 15);
     const uint32_t sel = (uint32_t)t | ((uint32_t)(t + 4) << 4);
     int i = 0;
-    for (int u = blockIdx.x; u < U; u += P, i++) {
+    for (int u = FU == 3 ? 0 : blockIdx.x; FU == 3 || u < U; u += P, i++) {
         const int slot = i % NSLOT;
         sfp_wait(bar0 + 8 * slot, (i / NSLOT) & 1);
+        if (FU && i == 0 && tid == 0) sfftr(2);
         const int* m = s_meta + slot * SFP_META;
+        if constexpr (FU == 3) { u = m[3]; if (u < 0 || u >= U) break; }
         const int nc = m[0];
         const float sc_g = __int_as_float(m[1]), sc_u = __int_as_float(m[2]);
         const int ntv = (nc + 7) >> 3;
@@ -5000,6 +5166,8 @@ __device__ __forceinline__ void sfp_gu_impl(const ExpPtr* __restrict__ ep, const
         __syncwarp();
         if (lane == 0) sfp_arrive(bar0 + 8 * (NSLOT + slot));
     }
+    if constexpr (FU == 3) st[1] = i;
+    if (FU && tid == 0) sfftr(3);
     }
 }
 // (Tried: the gu producer warming L2 with the first dn units after its last unit: no net change, DRAM bytes just move.)
@@ -5013,7 +5181,7 @@ SFP_GU(1) SFP_GU(2) SFP_GU(3) SFP_GU(4)
 // done: int[1024] zero-initialised; the last CTA resets it. grid = SM count (all CTAs co-resident), 288 threads.
 #define SFF(NT) extern "C" __global__ void __launch_bounds__(288, 1) tc_sff_nt##NT( \
         const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, bf16* eact, float* Y, int bfo, int* done) { \
-    PDL_LAUNCH; \
+    PDL_LAUNCH; if (threadIdx.x == 0) sfftr(0); \
     sfp_gu_impl<NT, 2, 1>(ep, ent, nexp, prs, X, eact, done); \
     __syncthreads(); \
     { extern __shared__ __align__(128) uint8_t sfp_sm[]; \
@@ -5022,6 +5190,25 @@ SFP_GU(1) SFP_GU(2) SFP_GU(3) SFP_GU(4)
     __syncthreads(); \
     sfp_dn_impl<NT, 3, 1, 1>(ep, ent, nexp, prs, eact, Y, bfo, done); }
 SFF(1) SFF(2) SFF(3) SFF(4)
+// opt-dec2 FERRITE_SFF=2: as tc_sff, but gate/up and down share one 2-slot ring: the producer warp moves from its last
+// gate/up unit straight to its first down unit (no __syncthreads / barrier re-init between the phases), and down weights
+// are requested before waiting for the entry's eact rows. Same units, same instruction sequences -> bit-identical.
+#define SFF2(NT) extern "C" __global__ void __launch_bounds__(288, 1) tc_sff2_nt##NT( \
+        const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, bf16* eact, float* Y, int bfo, int* done) { \
+    PDL_LAUNCH; if (threadIdx.x == 0) sfftr(0); \
+    sfp_gu_impl<NT, 2, 2>(ep, ent, nexp, prs, X, eact, done); \
+    const int U = *nexp * 16, b = blockIdx.x, P = gridDim.x; \
+    sfp_dn_impl<NT, 2, 1, 2>(ep, ent, nexp, prs, eact, Y, bfo, done, b < U ? (U - 1 - b) / P + 1 : 0); }
+SFF2(1) SFF2(2) SFF2(3) SFF2(4)
+// opt-dec2 FERRITE_SFF=3: tc_sff2 + dynamic unit schedule (each producer draws its next unit from a global counter; gate/up
+// units first, then down units, so big units go first and small ones fill the tail). Unit math unchanged -> bit-identical.
+#define SFF3(NT) extern "C" __global__ void __launch_bounds__(288, 1) tc_sff3_nt##NT( \
+        const ExpPtr* ep, const int* ent, const int* nexp, const int* prs, const bf16* X, bf16* eact, float* Y, int bfo, int* done) { \
+    PDL_LAUNCH; if (threadIdx.x == 0) sfftr(0); \
+    int st[2] = {0, 0}; \
+    sfp_gu_impl<NT, 2, 3>(ep, ent, nexp, prs, X, eact, done, st); \
+    sfp_dn_impl<NT, 2, 1, 3>(ep, ent, nexp, prs, eact, Y, bfo, done, st[1], st[0]); }
+SFF3(1) SFF3(2) SFF3(3) SFF3(4)
 
 // ============================================================================================================
 // PMQ (FERRITE_PMOE_P=1): pipelined SF4D64 prefill experts (M > 31), drop-in for tc_pmoe_sf4d6_g{0,1} (same grid, same
