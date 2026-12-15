@@ -1964,8 +1964,12 @@ __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1, uin
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+// FERRITE_ATTN_CHUNK (host writes g_attn_chunk once at enable_batch): keys per split before the 16-split cap (default 512).
+// The split depends on the key count n only (position), never on the rows of the pass.
+__device__ int g_attn_chunk = 512;
 __device__ __forceinline__ void attn_split(int n, int* nsplit, int* slen) {
-    int ns = (n + 511) / 512; if (ns > 16) ns = 16; if (ns < 1) ns = 1;
+    const int ch = g_attn_chunk;
+    int ns = (n + ch - 1) / ch; if (ns > 16) ns = 16; if (ns < 1) ns = 1;
     *nsplit = ns; *slen = ((n + ns - 1) / ns + ATK - 1) / ATK * ATK;
 }
 extern "C" __global__ void __launch_bounds__(128) attn_tc_b(const bf16* __restrict__ q, const bf16* __restrict__ kcache, const bf16* __restrict__ vcache,

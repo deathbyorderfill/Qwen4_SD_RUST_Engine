@@ -31,6 +31,7 @@ extern "C" {
     fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
     fn cuModuleLoadData(m: *mut CUmodule, image: *const c_void) -> CUresult;
     fn cuModuleGetFunction(f: *mut CUfunction, m: CUmodule, name: *const c_char) -> CUresult;
+    fn cuModuleGetGlobal_v2(d: *mut CUdeviceptr, bytes: *mut usize, m: CUmodule, name: *const c_char) -> CUresult;
     fn cuFuncSetAttribute(f: CUfunction, attr: c_int, v: c_int) -> CUresult;
     fn cuMemAlloc_v2(p: *mut CUdeviceptr, bytes: usize) -> CUresult;
     fn cuMemFree_v2(p: CUdeviceptr) -> CUresult;
@@ -217,6 +218,15 @@ impl Module {
         let mut m = std::ptr::null_mut();
         unsafe { ck(cuModuleLoadData(&mut m, image.as_ptr() as *const c_void), "cuModuleLoadData")? };
         Ok(Module { m })
+    }
+    /// write a 4-byte __device__ variable of this module (synchronous)
+    pub fn set_global_i32(&self, name: &str, v: i32) -> Result<()> {
+        let c = CString::new(name).unwrap();
+        let (mut d, mut n) = (0 as CUdeviceptr, 0usize);
+        unsafe {
+            ck(cuModuleGetGlobal_v2(&mut d, &mut n, self.m, c.as_ptr()), &format!("cuModuleGetGlobal({name})"))?;
+            ck(cuMemcpyHtoD_v2(d, &v as *const i32 as *const c_void, 4), "cuMemcpyHtoD")
+        }
     }
     pub fn func(&self, name: &str) -> Result<Func> {
         let c = CString::new(name).unwrap();

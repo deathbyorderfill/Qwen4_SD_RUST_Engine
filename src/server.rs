@@ -10,14 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Clone)]
 pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub temperature: f32, pub stop_ids: Vec<u32>, pub top_p: f32, pub top_k: usize, pub seed: Option<u64>,
                        /// `</think>` id when generation starts inside a thinking block (enables the repetition guard there).
-                       pub think_end: Option<u32> }
+                       pub think_end: Option<u32>,
+                       /// Prefix-cache namespace (hash of the request's `cache_salt`, 0 = none): requests only share cached
+                       /// prefixes with requests of the same salt.
+                       pub salt: u64 }
+/// Exact scoring result of a prompt: per prompt position i >= 1, log P(prompt[i] | prompt[..i]) with the argmax token and
+/// its log-probability at that position; then the generated tokens with the same three values.
+#[derive(Default, Clone)]
+pub struct ScoreOut { pub prompt: Vec<(f32, u32, f32)>, pub gen: Vec<(u32, f32, u32, f32)>, pub finish: &'static str, pub prefill_s: f64, pub decode_s: f64 }
 #[derive(Default, Clone)]
 pub struct GenStats { pub prefill_s: f64, pub decode_s: f64, pub rounds: u64, pub drafted: u64, pub accepted: u64, pub cached: u64 }
 pub trait Engine: Send + Sync {
     /// Generate; call `emit(token)` per token, stop early when it returns false.
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String>;
+    /// Exact prompt log-probabilities (full-vocab log-softmax, full-precision head), then up to `max_tokens` generated
+    /// tokens with their log-probabilities. Not every engine can do it.
+    fn score(&self, _r: &GenRequest) -> Result<ScoreOut, String> { Err("prompt scoring is not supported by this engine".into()) }
 }
 
 /// Stub: echoes the prompt's last user turn (to test the API path end to end).
@@ -112,6 +123,7 @@ impl Server {
                 ("GET", "/health") => respond(&mut w, 200, "{}")?,
                 ("POST", "/tokenize") => self.tokenize(&mut w, &req)?,
                 ("POST", "/v1/chat/completions") => self.chat(&mut w, &req)?,
+                ("POST", "/v1/completions") => self.completions(&mut w, &req)?,
                 _ => respond(&mut w, 404, &err_body("not found"))?,
             }
         }
@@ -143,12 +155,14 @@ impl Server {
         let mut ids = vec![];
         for seg in &segs { self.tok.encode_segment(&seg.text, seg.allow_special, &mut ids); }
         let return_token_ids = body.get("return_token_ids").and_then(|x| x.as_bool()).unwrap_or(false);
+        let ignore_eos = body.get("ignore_eos").and_then(|x| x.as_bool()).unwrap_or(false);
         let g = GenRequest { prompt: ids.clone(), max_tokens: body.get("max_tokens").or(body.get("max_completion_tokens")).and_then(|x| x.as_i64()).unwrap_or(4096) as usize,
-                             temperature: body.get("temperature").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32, stop_ids: self.eos.clone(),
+                             temperature: body.get("temperature").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                             stop_ids: if ignore_eos { vec![] } else { self.eos.clone() },
                              top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(0.95) as f32,
                              top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(20),
                              seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64),
-                             think_end: if eff != "off" { self.think_end } else { None } };
+                             think_end: if eff != "off" { self.think_end } else { None }, salt: salt_of(&body) };
         let thinking = eff != "off";
         let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
         let tools = body.get("tools").and_then(|x| x.as_arr()).unwrap_or(&[]);
@@ -171,7 +185,7 @@ impl Server {
             write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
             write!(w, "{}", chunk(obj(vec![("role", s("assistant"))]), Json::Null, vec![]))?; w.flush()?;
         }
-        let eos = self.eos.clone();
+        let eos = if ignore_eos { vec![] } else { self.eos.clone() };
         let res = self.engine.generate(&g, &mut |t| {
             if eos.contains(&t) { finish = "stop"; return false; }
             n += 1;
@@ -292,6 +306,240 @@ impl Server {
                               ("usage", usage), ("tensorfold", tf)];
         if return_token_ids { resp_v.push(("prompt_token_ids", Json::Arr(ids.iter().map(|&x| Json::Int(x as i64)).collect()))); }
         let resp = obj(resp_v);
+        respond(w, 200, &resp.dump())
+    }
+}
+
+/// Prefix-cache namespace of a request: FNV-1a of its `cache_salt` string (0 = no salt).
+fn salt_of(body: &Json) -> u64 {
+    match body.get("cache_salt").and_then(|x| x.as_str()) {
+        Some(st) if !st.is_empty() => {
+            let mut h = 0xcbf29ce484222325u64;
+            for b in st.bytes() { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+            if h == 0 { 1 } else { h }
+        }
+        _ => 0,
+    }
+}
+
+/// A float for the JSON body (non-finite values become null).
+fn fnum(x: f32) -> Json { if x.is_finite() { Json::Num(x as f64) } else { Json::Null } }
+
+/// Stop-string scanner for streamed text: holds back a tail that could still grow into a stop string.
+struct StopScan { stops: Vec<String>, text: String, sent: usize, hit: bool }
+impl StopScan {
+    fn new(stops: Vec<String>) -> StopScan { StopScan { stops, text: String::new(), sent: 0, hit: false } }
+    /// Append `piece`; returns the text that is safe to emit now. After a stop string is found, `hit` is set and the text
+    /// ends right before it.
+    fn push(&mut self, piece: &str) -> String {
+        let from = self.text.len().saturating_sub(self.stops.iter().map(|x| x.len()).max().unwrap_or(0));
+        self.text.push_str(piece);
+        if let Some(p) = self.stops.iter().filter(|x| !x.is_empty()).filter_map(|x| self.text[floor_cb(&self.text, from)..].find(x.as_str()).map(|i| i + floor_cb(&self.text, from))).min() {
+            self.text.truncate(p); self.hit = true;
+            return self.take(self.text.len());
+        }
+        let hold = self.stops.iter().map(|x| x.len().saturating_sub(1)).max().unwrap_or(0);
+        let upto = floor_cb(&self.text, self.text.len().saturating_sub(hold)).max(self.sent);
+        self.take(upto)
+    }
+    fn take(&mut self, upto: usize) -> String { let s = self.text[self.sent..upto].to_string(); self.sent = upto; s }
+    fn flush(&mut self) -> String { let n = self.text.len(); self.take(n) }
+}
+fn floor_cb(s: &str, mut i: usize) -> usize { i = i.min(s.len()); while i > 0 && !s.is_char_boundary(i) { i -= 1; } i }
+
+impl Server {
+    /// OpenAI-style text completions. `prompt` is a string or a list of token ids (one prompt per request). With `logprobs`,
+    /// `echo` + `logprobs` or `prompt_logprobs`, the request runs the engine's exact scoring path (full-vocab log-softmax from
+    /// the full-precision lm_head, no drafting); otherwise it is ordinary generation through the batch scheduler.
+    fn completions(&self, w: &mut TcpStream, req: &Req) -> std::io::Result<()> {
+        let body = match std::str::from_utf8(&req.body).map_err(|e| e.to_string()).and_then(Json::parse) { Ok(b) => b, Err(e) => return respond(w, 400, &err_body(&e)) };
+        // Prompt: text, token ids, or a one-element list of either.
+        let pj = match body.get("prompt") { Some(Json::Arr(v)) if v.len() == 1 && !matches!(v[0], Json::Int(_)) => Some(&v[0]), x => x };
+        let (ids, prompt_text): (Vec<u32>, Option<String>) = match pj {
+            Some(Json::Str(t)) => (self.tok.encode(t), Some(t.clone())),
+            Some(Json::Arr(v)) => {
+                let mut ids = Vec::with_capacity(v.len());
+                for x in v {
+                    match x { Json::Int(i) if *i >= 0 && (*i as usize) < crate::model::VOCAB => ids.push(*i as u32),
+                              _ => return respond(w, 400, &err_body("prompt must be a string or a list of token ids (one prompt per request)")) }
+                }
+                (ids, None)
+            }
+            _ => return respond(w, 400, &err_body("prompt must be a string or a list of token ids")),
+        };
+        if ids.is_empty() { return respond(w, 400, &err_body("prompt is empty")); }
+        if body.get("n").and_then(|x| x.as_i64()).unwrap_or(1) != 1 || body.get("best_of").and_then(|x| x.as_i64()).unwrap_or(1) != 1 {
+            return respond(w, 400, &err_body("only n = 1 is supported"));
+        }
+        if body.get("suffix").map(|x| !matches!(x, Json::Null)).unwrap_or(false) { return respond(w, 400, &err_body("suffix is not supported")); }
+        let ignore_eos = body.get("ignore_eos").and_then(|x| x.as_bool()).unwrap_or(false);
+        let echo = body.get("echo").and_then(|x| x.as_bool()).unwrap_or(false);
+        let logprobs = body.get("logprobs").and_then(|x| match x { Json::Bool(true) => Some(1), Json::Bool(false) => None, j => j.as_i64() }).map(|k| k.max(0) as usize);
+        let prompt_lp = body.get("prompt_logprobs").and_then(|x| x.as_i64()).map(|k| k.max(0) as usize);
+        let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+        let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(false);
+        let stops: Vec<String> = match body.get("stop") {
+            Some(Json::Str(x)) => vec![x.clone()],
+            Some(Json::Arr(v)) => v.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).filter(|x| !x.is_empty()).collect(),
+            _ => vec![],
+        };
+        let max_tokens = body.get("max_tokens").and_then(|x| x.as_i64()).unwrap_or(16).max(0) as usize;
+        let g = GenRequest {
+            prompt: ids.clone(), max_tokens,
+            temperature: body.get("temperature").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            stop_ids: if ignore_eos { vec![] } else { self.eos.clone() },
+            top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(0),
+            seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64),
+            think_end: None, salt: salt_of(&body),
+        };
+        let req_num = REQ_ID.fetch_add(1, Ordering::Relaxed);
+        let id = format!("cmpl-ferrite{:016x}", req_num);
+        let created = Json::Int(now());
+        let np = ids.len();
+        let ptext = || prompt_text.clone().unwrap_or_else(|| self.tok.decode(&ids));
+        let usage = |nc: usize, cached: u64| obj(vec![("prompt_tokens", Json::Int(np as i64)), ("completion_tokens", Json::Int(nc as i64)),
+            ("total_tokens", Json::Int((np + nc) as i64)), ("prompt_tokens_details", obj(vec![("cached_tokens", Json::Int(cached as i64))]))]);
+        let chunk = |text: &str, lp: Json, fin: Json| -> String {
+            format!("data: {}\n\n", obj(vec![("id", s(&id)), ("object", s("text_completion")), ("created", created.clone()), ("model", s(&self.model)),
+                ("choices", Json::Arr(vec![obj(vec![("index", Json::Int(0)), ("text", s(text)), ("logprobs", lp), ("finish_reason", fin)])]))]).dump())
+        };
+        let tstr = |t: u32| String::from_utf8_lossy(&self.tok.decode_bytes(&[t])).into_owned();
+
+        if logprobs.is_some() || prompt_lp.is_some() {
+            // Exact scoring path.
+            let sc = match self.engine.score(&g) {
+                Ok(x) => x,
+                Err(e) => return respond(w, if e.contains("not supported") { 400 } else { 500 }, &err_body(&e)),
+            };
+            // Generated text, cut at a stop string (tokens after the cut are dropped).
+            let mut scan = StopScan::new(stops);
+            let mut gen_text = String::new();
+            let mut det = Detok::new();
+            let mut ngen = 0usize;
+            let mut finish = if sc.finish.is_empty() { "length" } else { sc.finish };
+            for &(t, ..) in &sc.gen {
+                ngen += 1;
+                if !ignore_eos && self.eos.contains(&t) { break; }
+                gen_text += &scan.push(&det.push(&self.tok.decode_bytes(&[t])));
+                if scan.hit { finish = "stop"; break; }
+            }
+            if !scan.hit { gen_text += &scan.push(&det.flush()); gen_text += &scan.flush(); if scan.hit { finish = "stop"; } }
+            let mut text = String::new();
+            let (mut toks, mut tlp, mut top, mut off): (Vec<Json>, Vec<Json>, Vec<Json>, Vec<Json>) = (vec![], vec![], vec![], vec![]);
+            let mut char_off = 0usize;
+            let mut push_tok = |t: u32, lp: Option<f32>, tops: Option<Vec<(u32, f32)>>| {
+                let ts = tstr(t);
+                off.push(Json::Int(char_off as i64)); char_off += ts.chars().count();
+                toks.push(Json::Str(ts));
+                tlp.push(lp.map(fnum).unwrap_or(Json::Null));
+                top.push(match tops {
+                    Some(v) => { let mut o: Vec<(String, Json)> = vec![]; for (id, l) in v { let k = tstr(id); if !o.iter().any(|x| x.0 == k) { o.push((k, fnum(l))); } } Json::Obj(o) }
+                    None => Json::Null,
+                });
+            };
+            if echo {
+                text += &ptext();
+                push_tok(ids[0], None, None);
+                for (i, &(lp, t1, l1)) in sc.prompt.iter().enumerate() {
+                    let t = ids[i + 1];
+                    push_tok(t, Some(lp), if logprobs.unwrap_or(0) > 0 { Some(if t1 == t { vec![(t, lp)] } else { vec![(t1, l1), (t, lp)] }) } else { None });
+                }
+            }
+            text += &gen_text;
+            for &(t, lp, t1, l1) in sc.gen.iter().take(ngen) {
+                push_tok(t, Some(lp), if logprobs.unwrap_or(0) > 0 { Some(if t1 == t { vec![(t, lp)] } else { vec![(t1, l1), (t, lp)] }) } else { None });
+            }
+            let lpj = if logprobs.is_some() {
+                obj(vec![("tokens", Json::Arr(toks)), ("token_logprobs", Json::Arr(tlp)), ("top_logprobs", Json::Arr(top)), ("text_offset", Json::Arr(off))])
+            } else { Json::Null };
+            let mut ch0 = vec![("index", Json::Int(0)), ("text", s(&text)), ("logprobs", lpj), ("finish_reason", s(finish))];
+            if let Some(k) = prompt_lp {
+                let mut v = vec![Json::Null];
+                for (i, &(lp, t1, l1)) in sc.prompt.iter().enumerate() {
+                    let t = ids[i + 1];
+                    let ent = |id: u32, l: f32, rank: i64| (id.to_string(), obj(vec![("logprob", fnum(l)), ("rank", Json::Int(rank)), ("decoded_token", s(&tstr(id)))]));
+                    let mut o = vec![ent(t, lp, if t == t1 { 1 } else { 2 })];
+                    if k > 0 && t1 != t { o.push(ent(t1, l1, 1)); }
+                    v.push(Json::Obj(o));
+                }
+                ch0.push(("prompt_logprobs", Json::Arr(v)));
+            }
+            let tf = obj(vec![("prefill_s", Json::Num(sc.prefill_s)), ("decode_s", Json::Num(sc.decode_s)), ("engine", s("ferrite")), ("path", s("score"))]);
+            if stream {
+                write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+                let lp = obj(ch0.iter().filter(|x| x.0 != "index" && x.0 != "text" && x.0 != "finish_reason").map(|x| (x.0, x.1.clone())).collect());
+                write!(w, "{}", chunk(&text, lp.get("logprobs").cloned().unwrap_or(Json::Null), s(finish)))?;
+                if include_usage {
+                    write!(w, "data: {}\n\n", obj(vec![("id", s(&id)), ("object", s("text_completion")), ("created", created.clone()), ("model", s(&self.model)),
+                        ("choices", Json::Arr(vec![])), ("usage", usage(ngen, 0))]).dump())?;
+                }
+                write!(w, "data: [DONE]\n\n")?; w.flush()?;
+                let _ = w.shutdown(std::net::Shutdown::Both);
+                return Ok(());
+            }
+            let resp = obj(vec![("id", s(&id)), ("object", s("text_completion")), ("created", created), ("model", s(&self.model)),
+                                ("choices", Json::Arr(vec![obj(ch0)])), ("usage", usage(ngen, 0)), ("tensorfold", tf)]);
+            return respond(w, 200, &resp.dump());
+        }
+
+        // Ordinary generation through the batch scheduler (same prefill / decode as chat).
+        if stream {
+            write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+            if echo { write!(w, "{}", chunk(&ptext(), Json::Null, Json::Null))?; }
+            w.flush()?;
+        }
+        let mut det = Detok::new(); let mut scan = StopScan::new(stops);
+        let mut text = if echo && !stream { ptext() } else { String::new() };
+        let mut n = 0usize; let mut finish = "length"; let mut io_err = None;
+        let eos = g.stop_ids.clone();
+        let res = if max_tokens == 0 { Ok(GenStats::default()) } else { self.engine.generate(&g, &mut |t| {
+            if eos.contains(&t) { finish = "stop"; return false; }
+            n += 1;
+            let piece = scan.push(&det.push(&self.tok.decode_bytes(&[t])));
+            if !piece.is_empty() {
+                text += &piece;
+                if stream {
+                    if let Err(e) = write!(w, "{}", chunk(&piece, Json::Null, Json::Null)).and_then(|_| w.flush()) { io_err = Some(e); return false; }
+                }
+            }
+            if scan.hit { finish = "stop"; return false; }
+            n < max_tokens
+        }) };
+        if let Some(e) = io_err { return Err(e); }
+        let st = match res {
+            Ok(x) => x,
+            // A stop string ended the request from this side: the engine drops a cancelled request without final stats.
+            Err(_) if scan.hit => GenStats::default(),
+            Err(e) => {
+                if stream {
+                    let _ = write!(w, "data: {}\n\ndata: [DONE]\n\n", err_body(&e));
+                    let _ = w.flush();
+                    let _ = w.shutdown(std::net::Shutdown::Both);
+                    return Ok(());
+                }
+                return respond(w, if e.contains("limit") { 400 } else { 500 }, &err_body(&e));
+            }
+        };
+        let tail = if scan.hit { String::new() } else { let t = scan.push(&det.flush()); t + &scan.flush() };
+        if scan.hit { finish = "stop"; }
+        text += &tail;
+        let tf = obj(vec![("prefill_s", Json::Num(st.prefill_s)), ("decode_s", Json::Num(st.decode_s)), ("rounds", Json::Int(st.rounds as i64)),
+                          ("drafted", Json::Int(st.drafted as i64)), ("accepted", Json::Int(st.accepted as i64)), ("cached", Json::Int(st.cached as i64)), ("engine", s("ferrite"))]);
+        if stream {
+            if !tail.is_empty() { write!(w, "{}", chunk(&tail, Json::Null, Json::Null))?; }
+            write!(w, "{}", chunk("", Json::Null, s(finish)))?;
+            if include_usage {
+                write!(w, "data: {}\n\n", obj(vec![("id", s(&id)), ("object", s("text_completion")), ("created", created.clone()), ("model", s(&self.model)),
+                    ("choices", Json::Arr(vec![])), ("usage", usage(n, st.cached)), ("tensorfold", tf)]).dump())?;
+            }
+            write!(w, "data: [DONE]\n\n")?; w.flush()?;
+            let _ = w.shutdown(std::net::Shutdown::Both);
+            return Ok(());
+        }
+        let resp = obj(vec![("id", s(&id)), ("object", s("text_completion")), ("created", created), ("model", s(&self.model)),
+                            ("choices", Json::Arr(vec![obj(vec![("index", Json::Int(0)), ("text", s(&text)), ("logprobs", Json::Null), ("finish_reason", s(finish))])])),
+                            ("usage", usage(n, st.cached)), ("tensorfold", tf)]);
         respond(w, 200, &resp.dump())
     }
 }

@@ -69,6 +69,8 @@ pub fn requant8(w: u64, n: usize, k: usize, s: &Stream) -> R<(DBuf, DBuf)> {
     Ok(out)
 }
 
+const SFP_GU_SMEM: u32 = 8192 + 2 * (64 * 656 + 2048) + 2 * 160 + 2 * 2 * 8; // = sfp_gu_smem(2) in tcg.cu
+const SFP_DN_SMEM: u32 = 8192 + 3 * (128 * 160 + 1024 + 8 * 1040) + 3 * 160 + 2 * 3 * 8; // = sfp_dn_smem(3, 1)
 pub struct Tc {
     _m: Module,
     f: HashMap<String, Func>,
@@ -109,6 +111,23 @@ pub struct Tc {
     warp_sub: usize,
     pub cls: std::cell::Cell<u8>,
     warp_moe_maxm: usize,
+    /// FERRITE_MOE_CHUNK: tokens per routed-expert entry on the SF4D prefill kernels (0 = chunk_m, i.e. 128)
+    pub moe_chunk_ovr: usize,
+    /// FERRITE_PMOE_PF: SF4D prefill expert kernels with the next K step's weight words loaded one step ahead (same math)
+    pub pmoe_pf: bool,
+    /// FERRITE_PMOE_T128: SF4D prefill expert kernels with 128-token tiles (one weight unpack feeds twice the tokens)
+    pub pmoe_t128: bool,
+    /// FERRITE_SF4D_K=1: tensor-core SF4D64 decode/verify expert kernels (tc_sfk_*), default off
+    pub sfk: bool,
+    /// FERRITE_SF4D_P=1: persistent streaming versions of the SFK kernels (tc_sfp_*; bit-identical outputs), default off.
+    /// Implies the SFK path. sfp_grid = persistent CTAs (one per SM; FERRITE_SFP_GRID overrides).
+    pub sfp: bool,
+    sfp_grid: u32,
+    /// FERRITE_SFP_MASK (debug): 1 = persistent gu, 2 = persistent dn, 3 = both (default)
+    pub sfp_mask: usize,
+    /// FERRITE_PMOE_P=1: pipelined SF4D64 prefill experts (tc_pmq_*; bit-identical to tc_pmoe_sf4d6) with gate/up fused with
+    /// the routed SwiGLU + H_32 (pmq_gu_sw), default off
+    pub pmoe_p: bool,
     warp_moe_dn_maxm: usize,
     csm_mx8_min: usize,
     csm_mx8_max: usize,
@@ -136,6 +155,12 @@ pub struct Gx {
     pub xq_pd: usize,
     pub moe_pf: usize,
     pub abl: i32,
+    /// FERRITE_GX_GM: token tiles per L2 group of the dense block order (0 = the old compile-time 8)
+    pub gm: usize,
+    /// FERRITE_GX_GM_MIB: if > 0, the group height is sized per launch so the group's activation slab fits this many MiB
+    pub gm_mib: usize,
+    /// FERRITE_GX_PDL_LATE: dense kernels request their static weight prologue before the PDL wait
+    pub pdl_late: bool,
     bufs: std::cell::RefCell<Vec<Option<DBuf>>>,
 }
 pub const GX_MOE: usize = 1;
@@ -182,6 +207,9 @@ impl Gx {
             xq_pd: env_usize("FERRITE_GX_PD", 0),
             moe_pf: env_usize("FERRITE_GX_MOE_PF", 0),
             abl: env_usize("FERRITE_GX_ABL", 0) as i32,
+            gm: env_usize("FERRITE_GX_GM", 0).min(255),
+            gm_mib: env_usize("FERRITE_GX_GM_MIB", 0),
+            pdl_late: env_bool("FERRITE_GX_PDL_LATE", false),
             bufs: std::cell::RefCell::new(vec![
                 Some(DBuf::new(32 << 20)?), Some(DBuf::new(2 << 20)?),
                 None, None, Some(DBuf::new(1 << 20)?), None,
@@ -223,9 +251,18 @@ impl Gx {
         let (a, b0) = Self::gx_args(mats, tn);
         let f = self.f.get(&format!("gx_dense_f{fl}_r{nr}_t{nt}_c{ct}_w{wt}_s2")).ok_or("gx: no such dense tile config")?;
         let sm = (2 * Self::stage_bytes(fl, tn, tm)).max(tm * tn * 4);
-        let (k_, m_, abl) = (k as i32, m as i32, self.abl);
-        unsafe { f.launch((((m + tm - 1) / tm) as u32, b0 as u32, 1), ((32 * nr * nt) as u32, 1, 1), sm as u32, s.s, &mut args![a, xq, xs, k_, m_, abl])?; }
+        let mb = (m + tm - 1) / tm;
+        let (k_, m_, abl) = (k as i32, m as i32, self.abl | ((self.group_m(fl, k, tm, mb) as i32) << 8) | if self.pdl_late { 64 } else { 0 });
+        unsafe { f.launch((mb as u32, b0 as u32, 1), ((32 * nr * nt) as u32, 1, 1), sm as u32, s.s, &mut args![a, xq, xs, k_, m_, abl])?; }
         Ok(())
+    }
+    /// L2 group height (token tiles) for the dense block order; 0 = kernel default (8)
+    fn group_m(&self, fl: usize, k: usize, tm: usize, mb: usize) -> usize {
+        if self.gm_mib > 0 {
+            let row = match fl { 3 => k + k / 32, 1 => k / 2 + k / 16, _ => 2 * k };
+            return ((self.gm_mib << 20) / (tm * row)).clamp(1, mb.clamp(1, 255));
+        }
+        self.gm
     }
     fn gx_args(mats: &[(u64, u64, f32, usize, u64, usize)], tn: usize) -> (GxArgs, usize) {
         let mut a = GxArgs { m: [GxMat::default(); 4], nmat: mats.len() as i32, pad: 0 };
@@ -412,7 +449,7 @@ impl Tc {
                 }
             }
         }
-        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_warp_moe_sf4d5_gu_sw_c1", "tc_warp_moe_sf4d5_gu_sw_c8", "tc_warp_moe_sf4d6_gu_sw_c1", "tc_warp_moe_sf4d6_gu_sw_c8", "tc_warp_moe_sf4d5_dn_h32_c1", "tc_warp_moe_sf4d5_dn_h32_c8", "tc_warp_moe_sf4d6_dn_h32_c1", "tc_warp_moe_sf4d6_dn_h32_c8", "tc_warp_moe_sf4d5_dn_c1", "tc_warp_moe_sf4d5_dn_c8", "tc_warp_moe_sf4d6_dn_c1", "tc_warp_moe_sf4d6_dn_c8", "tc_moe_sf4d5_dn_h32", "tc_moe_sf4d6_dn_h32", "tc_moe_sf4d5_dn", "tc_moe_sf4d6_dn", "tc_pmoe_sf4d5_g1", "tc_pmoe_sf4d5_g0", "tc_pmoe_sf4d6_g1", "tc_pmoe_sf4d6_g0", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2"] {
+        for n in ["tc_upmix_f0_r16", "tc_upmix_f3_r16", "tc_mxf8_upmix_r16_s2", "tc_mxf8_upmix_x1", "tc_mxf8_upmix_x2", "tc_mxf8_upmix_x3", "tc_csm_upmix_mx8_c1", "tc_csm_upmix_mx8_c2", "tc_tmoe4_g1", "tc_tmoe4_g0", "tc_pmoe4_nv_sw_t64_s2", "tc_pmoe4_nv_sw_t128_s2", "tc_pmoe4_nv_g0_t64_s2", "tc_pmoe4_nv_g0_t128_s2", "tc_pmoe4_nv_dn_acc_t64_s2", "tc_warp_moe4_gu_sw_c1", "tc_warp_moe4_gu_sw_c8", "tc_warp_moe4_dn_c1", "tc_warp_moe4_dn_c8", "tc_warp_moe_sf4d5_gu_sw_c1", "tc_warp_moe_sf4d5_gu_sw_c8", "tc_warp_moe_sf4d6_gu_sw_c1", "tc_warp_moe_sf4d6_gu_sw_c8", "tc_warp_moe_sf4d5_dn_h32_c1", "tc_warp_moe_sf4d5_dn_h32_c8", "tc_warp_moe_sf4d6_dn_h32_c1", "tc_warp_moe_sf4d6_dn_h32_c8", "tc_warp_moe_sf4d5_dn_c1", "tc_warp_moe_sf4d5_dn_c8", "tc_warp_moe_sf4d6_dn_c1", "tc_warp_moe_sf4d6_dn_c8", "tc_moe_sf4d5_dn_h32", "tc_moe_sf4d6_dn_h32", "tc_moe_sf4d5_dn", "tc_moe_sf4d6_dn", "tc_pmoe_sf4d5_g1", "tc_pmoe_sf4d5_g0", "tc_pmoe_sf4d6_g1", "tc_pmoe_sf4d6_g0", "tc_sfk_gu_nt1", "tc_sfk_gu_nt2", "tc_sfk_gu_nt3", "tc_sfk_gu_nt4", "tc_sfk_dn_nt1", "tc_sfk_dn_nt2", "tc_sfk_dn_nt3", "tc_sfk_dn_nt4", "sfk_init_lut", "tc_sfp_gu_nt1", "tc_sfp_gu_nt2", "tc_sfp_gu_nt3", "tc_sfp_gu_nt4", "tc_sfp_dn_nt1", "tc_sfp_dn_nt2", "tc_sfp_dn_nt3", "tc_sfp_dn_nt4", "tc_pmq_sf4d6_g1", "tc_pmq_sf4d6_g0", "tc_pmq_sf4d6_g1_sw", "tc_pmq_dn_r4", "tc_csm_mx8_c1", "tc_csm_mx8_c2", "tc_csm_mx8_b64_c1", "tc_csm_mx8_b64_c2", "tc_csm_mx8_multi_c1", "tc_csm_mx8_multi_c2", "tc_csm_mx8_b64_multi_c1", "tc_csm_mx8_b64_multi_c2", "tc_csm_fp4_c1", "tc_csm_fp4_c2", "tc_csm_fp4_multi_c1", "tc_csm_fp4_multi_c2", "tc_pmoe_sf4d5_g1_pf", "tc_pmoe_sf4d5_g0_pf", "tc_pmoe_sf4d6_g1_pf", "tc_pmoe_sf4d6_g0_pf", "tc_pmoe_sf4d5_g1_t128", "tc_pmoe_sf4d5_g0_t128", "tc_pmoe_sf4d6_g1_t128", "tc_pmoe_sf4d6_g0_t128", "tc_pmoe_sf4d5_g1_pf_t128", "tc_pmoe_sf4d5_g0_pf_t128", "tc_pmoe_sf4d6_g1_pf_t128", "tc_pmoe_sf4d6_g0_pf_t128"] {
             f.insert(n.into(), m.func(n)?);
         }
         for mm in [1usize, 4, 8, 12, 16, 24, 32] {
@@ -473,7 +510,12 @@ impl Tc {
         let mb = Module::load(cuda::cubin("fwdb"))?;
         let skred = mb.func("splitk_reduce")?;
         let skred_hc_act = mb.func("splitk_reduce_hc_act")?;
-        Ok(Tc {
+        // SFP smem: LUT 8 KB + gu 2 x 43,008 B slots / dn 3 x 29,824 B slots (+ meta + mbarriers); see kernels/tcg.cu
+        for nt in 1..=4 {
+            f[&format!("tc_sfp_gu_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
+            f[&format!("tc_sfp_dn_nt{nt}")].set_max_dyn_smem(SFP_DN_SMEM as i32)?;
+        }
+        let tc = Tc {
             _m: m, f, group, group_c, group2,
             pipe: env_usize("FERRITE_MOE_PIPE", 2),
             tpipe: env_usize("FERRITE_TC_PIPE", 2),
@@ -499,6 +541,17 @@ impl Tc {
             warp_sub: env_usize("FERRITE_WARP_SUB", if rowinv() { 8 } else { 32 }).clamp(1, 32),
             cls: std::cell::Cell::new(0),
             warp_moe_maxm: env_usize("FERRITE_WARP_MOE_MAXM", if rowinv() { 31 } else { 16 }),
+            moe_chunk_ovr: { let c = env_usize("FERRITE_MOE_CHUNK", 0); if c == 0 { 0 } else { c.max(16) } },
+            pmoe_pf: env_bool("FERRITE_PMOE_PF", false),
+            pmoe_t128: env_bool("FERRITE_PMOE_T128", false),
+            sfk: env_bool("FERRITE_SF4D_K", false) || env_bool("FERRITE_SF4D_P", false),
+            sfp: env_bool("FERRITE_SF4D_P", false),
+            sfp_mask: env_usize("FERRITE_SFP_MASK", 3),
+            pmoe_p: env_bool("FERRITE_PMOE_P", false),
+            sfp_grid: {
+                let d = Device::open(0)?;
+                env_usize("FERRITE_SFP_GRID", d.attr(crate::cuda::attr::SM_COUNT).max(1) as usize) as u32
+            },
             warp_moe_dn_maxm: env_usize("FERRITE_WARP_MOE_DN_MAXM", if rowinv() { 0 } else { 1 }),
             // 17 = CSM kernels off: on GB10 the plain small-M path is 2-3 ms per pass faster for 7..16 rows (single-slot verify
             // 8 rows 25.2 -> 22.4 ms, 8 slots x 1 row 28.8 -> 26.6 ms; measured 2026-12-13). 7 restores them.
@@ -507,7 +560,9 @@ impl Tc {
             csm_b64: env_bool("FERRITE_CSM_B64", false),
             coal_dense: env_bool("FERRITE_COAL_DENSE", true),
             gx: Gx::load()?,
-        })
+        };
+        tc.sfk_init()?;
+        Ok(tc)
     }
 
     fn wmax(&self) -> usize { match self.cls.get() { 1 => self.warp_w_maxm, 2 => self.warp_t_maxm, _ => self.warp_maxm } }
@@ -950,6 +1005,9 @@ impl Tc {
         unsafe { f.launch((((m + 63) / 64) as u32, 64, 1), (256, 1, 1), sm as u32, s.s, &mut args![w, ws, xq, xs, m_, h, rinv, nw, mixed])?; }
         Ok(())
     }
+    fn pmoe_suf(&self) -> &'static str {
+        match (self.pmoe_pf, self.pmoe_t128) { (false, false) => "", (true, false) => "_pf", (false, true) => "_t128", (true, true) => "_pf_t128" }
+    }
     pub fn balanced(&self, m: usize) -> bool { self.balance && m >= self.tiled_min }
     pub fn chunk(&self) -> usize { 32 }
     /// tokens per routed-expert entry for an M-row pass (the gx expert kernels take 8*moe_ct tokens per weight tile)
@@ -958,6 +1016,11 @@ impl Tc {
         else if self.use_moe_t128(m) { 128 }
         else if self.use_moe_t64(m) { 64 }
         else { 32 }
+    }
+    /// tokens per entry that moe_group_f(sf4d = true) uses (grid sizing of the SF4D expert kernels must cover every entry)
+    pub fn chunk_sf4d(&self, m: usize) -> usize {
+        let c = self.chunk_m(m);
+        if self.moe_chunk_ovr > 0 && m > self.warp_moe_maxm { c.min(self.moe_chunk_ovr) } else { c }
     }
     pub fn use_gx_moe_sw(&self, m: usize) -> bool {
         self.balanced(m) && self.group2.is_some() && self.pipe >= 2 && self.moe_nvf4_mma && m >= self.gx.min_m && env_bool("FERRITE_GX_MOE_SW", true)
@@ -986,9 +1049,16 @@ impl Tc {
 
     /// Group the M*8 routed (row, k) pairs by expert (256 experts): ent [cap*3], nexp [1], prs [M*8]
     pub fn moe_group(&self, ids: u64, npairs: usize, ent: u64, nexp: u64, prs: u64, s: &Stream) -> R<()> {
+        self.moe_group_f(ids, npairs, false, ent, nexp, prs, s)
+    }
+    /// sf4d: the layer's experts run on the SF4D tensor-core kernels (tc_pmoe_sf4d*), which loop over any number of
+    /// tokens per entry, so FERRITE_MOE_CHUNK (if > 0) may set the tokens per entry for M > warp_moe_maxm.
+    pub fn moe_group_f(&self, ids: u64, npairs: usize, sf4d: bool, ent: u64, nexp: u64, prs: u64, s: &Stream) -> R<()> {
         let np = npairs as i32;
         if let Some(g2) = &self.group2 {
-            let ch: i32 = if self.balanced(npairs / 8) { self.chunk_m(npairs / 8) as i32 } else { 0 };
+            let m = npairs / 8;
+            let mut ch: i32 = if self.balanced(m) { self.chunk_m(m) as i32 } else { 0 };
+            if sf4d && ch > 0 && self.moe_chunk_ovr > 0 && m > self.warp_moe_maxm { ch = self.moe_chunk_ovr as i32; }
             unsafe { g2.launch((1, 1, 1), (512, 1, 1), 0, s.s, &mut args![ids, np, ch, ent, nexp, prs])? };
             return Ok(());
         }
@@ -1010,6 +1080,62 @@ impl Tc {
     pub fn can_moe_swiglu(&self, fmt: usize, m: usize) -> bool {
         if (fmt == FP4 || fmt == SF4D32 || fmt == SF4D64) && m <= self.warp_moe_maxm && env_bool("FERRITE_MOE_SWIGLU", true) { return true; }
         fmt == FP4 && m >= self.tiled_min && self.pipe >= 2 && self.moe_nvf4_mma && !self.gx_moe(m) && env_bool("FERRITE_MOE_SWIGLU", true)
+    }
+    /// SFK path usable for this layer/pass: both projections SF4D64 and M <= warp_moe_maxm (<= 31).
+    pub fn sfk_ok(&self, gu_fmt: usize, dn_fmt: usize, m: usize) -> bool {
+        self.sfk && gu_fmt == SF4D64 && dn_fmt == SF4D64 && m <= self.warp_moe_maxm && m <= 32
+    }
+    /// One-time fill of the bank-replicated bf16 magnitude table read by every tc_sfk_* kernel.
+    pub fn sfk_init(&self) -> R<()> {
+        if !self.sfk { return Ok(()); }
+        let s = Stream::null();
+        unsafe { self.f["sfk_init_lut"].launch((8, 1, 1), (256, 1, 1), 0, s.s, &mut args![])?; }
+        crate::cuda::ctx_sync()?;
+        Ok(())
+    }
+    /// SFK fused gate+up+SwiGLU, writes H_32-rotated eact (consume with sfk_dn only).
+    pub fn sfk_gu(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, m: usize, s: &Stream) -> R<()> {
+        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        let nt = ((m + 7) / 8).clamp(1, 4);
+        let f = &self.f[&format!("tc_sfk_gu_nt{nt}")];
+        unsafe { f.launch((16, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, eact])?; }
+        Ok(())
+    }
+    /// PMQ fused prefill gate+up+SwiGLU+H_32 usable for this layer (both projections SF4D64, down expects rotated eact)
+    pub fn pmq_ok(&self, gu_fmt: usize, dn_fmt: usize, dn_h32: bool) -> bool { self.pmoe_p && gu_fmt == SF4D64 && dn_fmt == SF4D64 && dn_h32 }
+    /// PMQ prefill gate+up with the routed SwiGLU + H_32 in its epilogue: writes the rotated eact (bit-identical to
+    /// tc_pmoe_sf4d6_g1 + moe_swiglu_h32_b). The shared expert's SwiGLU still has to run (shared_swiglu).
+    pub fn pmq_gu_sw(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, m: usize, s: &Stream) -> R<()> {
+        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        let z = 0i32;
+        unsafe { self.f["tc_pmq_sf4d6_g1_sw"].launch((8, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, eact, z])?; }
+        Ok(())
+    }
+    /// SFP (persistent streaming) fused gate+up+SwiGLU: same outputs as sfk_gu, bit for bit.
+    pub fn sfp_gu(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, m: usize, s: &Stream) -> R<()> {
+        let nt = ((m + 7) / 8).clamp(1, 4);
+        let f = &self.f[&format!("tc_sfp_gu_nt{nt}")];
+        unsafe { f.launch((self.sfp_grid, 1, 1), (288, 1, 1), SFP_GU_SMEM, s.s, &mut args![ep, ent, nexp, prs, x, eact])?; }
+        Ok(())
+    }
+    /// SFP down projection from the rotated eact of sfk_gu / sfp_gu.
+    pub fn sfp_dn(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
+        let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
+        let y = if bfo != 0 { self.dn_bf } else { y };
+        let nt = ((m + 7) / 8).clamp(1, 4);
+        let f = &self.f[&format!("tc_sfp_dn_nt{nt}")];
+        unsafe { f.launch((self.sfp_grid, 1, 1), (288, 1, 1), SFP_DN_SMEM, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
+        Ok(())
+    }
+    /// SFK down projection from the rotated eact of sfk_gu.
+    pub fn sfk_dn(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
+        let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
+        let y = if bfo != 0 { self.dn_bf } else { y };
+        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        let nt = ((m + 7) / 8).clamp(1, 4);
+        let f = &self.f[&format!("tc_sfk_dn_nt{nt}")];
+        unsafe { f.launch((16, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
+        Ok(())
     }
     pub fn moe_gu_swiglu(&self, fmt: usize, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, m: usize, s: &Stream) -> R<()> {
         let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
@@ -1057,7 +1183,7 @@ impl Tc {
     pub fn moe_dn_sf4d(&self, fmt: usize, do_h32: bool, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
         let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
         let y = if bfo != 0 { self.dn_bf } else { y };
-        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_sf4d(m)) as u32 } else { (m * 8).min(256) as u32 };
         let b = if fmt == SF4D64 { 6 } else { 5 };
         if m <= self.warp_moe_maxm {
             let suf = if do_h32 { "_h32" } else { "" };
@@ -1065,18 +1191,22 @@ impl Tc {
             unsafe { f.launch((16, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
             return Ok(());
         }
-        let f = &self.f[&format!("tc_pmoe_sf4d{b}_g0")];
-        unsafe { f.launch((16, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
+        // PMQ down (M >= 256): 4 row blocks of 128 per CTA (grid x = 4), bit-identical to tc_pmoe_sf4d6_g0; below 256 rows the
+        // entries hold ~2 tokens and the old kernel's 16-way row split is as fast (measured M = 64: 7.6 vs 7.7-8.3 ms / 40 layers)
+        let (f, nb) = if self.pmoe_p && fmt == SF4D64 && m >= 256 { (&self.f["tc_pmq_dn_r4"], 4u32) } else { (&self.f[&format!("tc_pmoe_sf4d{b}_g0{}", self.pmoe_suf())], 16u32) };
+        unsafe { f.launch((nb, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
         Ok(())
     }
     pub fn moe_f(&self, fmt: usize, gu: bool, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, y: u64, m: usize, s: &Stream) -> R<()> {
         let bfo: i32 = (self.bf16out && self.dn_bf != 0) as i32;
         let y = if bfo != 0 && !gu { self.dn_bf } else { y };
-        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_sf4d(m)) as u32 } else { (m * 8).min(256) as u32 };
         if fmt == SF4D32 || fmt == SF4D64 {
             let b = if fmt == SF4D64 { 6 } else { 5 };
             let nb = if gu { 8 } else { 16 };
-            let f = &self.f[&format!("tc_pmoe_sf4d{b}_g{}", gu as i32)];
+            let (f, nb) = if self.pmoe_p && fmt == SF4D64 {
+                if gu { (&self.f["tc_pmq_sf4d6_g1"], nb) } else if m >= 256 { (&self.f["tc_pmq_dn_r4"], 4) } else { (&self.f["tc_pmoe_sf4d6_g0"], nb) }
+            } else { (&self.f[&format!("tc_pmoe_sf4d{b}_g{}{}", gu as i32, self.pmoe_suf())], nb) };
             unsafe { f.launch((nb, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
             return Ok(());
         }
