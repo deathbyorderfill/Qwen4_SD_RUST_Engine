@@ -57,7 +57,9 @@ case "$PRESET" in
         export FERRITE_WARP_SUB="${FERRITE_WARP_SUB:-16}" FERRITE_SCHED_ALT="${FERRITE_SCHED_ALT:-1}"
         # 2026-12-14 round 2 (docs/SF4D_COMBINED_2026-12-14.md): decode L2 prefetch / attention prefetch / fused experts,
         # prefill HC-down + GDN + QSA tweaks (all bit-identical), C4 scheduler switches.
-        export FERRITE_PF="${FERRITE_PF:-1}" FERRITE_ATTN_PF="${FERRITE_ATTN_PF:-1}" FERRITE_SFF="${FERRITE_SFF:-1}"
+        export FERRITE_PF="${FERRITE_PF:-1}" FERRITE_ATTN_PF="${FERRITE_ATTN_PF:-1}" FERRITE_SFF="${FERRITE_SFF:-3}"
+        # round 3 (2026-12-15): work-stealing fused experts (SFF=3), 32-row passes on small-M kernels, GDN/HC-wb/coalesced early loads
+        export FERRITE_SMALLM32="${FERRITE_SMALLM32:-1}" FERRITE_GDN_PF="${FERRITE_GDN_PF:-3}" FERRITE_HCWB_PF="${FERRITE_HCWB_PF:-1}" FERRITE_COAL_XB="${FERRITE_COAL_XB:-1}"
         export FERRITE_HCDN2="${FERRITE_HCDN2:-5}" FERRITE_GDN_FAST="${FERRITE_GDN_FAST:-511}" FERRITE_QSA_XR="${FERRITE_QSA_XR:-1}" FERRITE_QSA_KEYS_MIB="${FERRITE_QSA_KEYS_MIB:-16}"
         export FERRITE_DF_SURV_TAU="${FERRITE_DF_SURV_TAU:-0.3}" FERRITE_DF_MIN_KEEP="${FERRITE_DF_MIN_KEEP:-2}" FERRITE_ALT_TAIL1="${FERRITE_ALT_TAIL1:-1}" FERRITE_ALT_GAP_MS="${FERRITE_ALT_GAP_MS:-1700}"
         ;;

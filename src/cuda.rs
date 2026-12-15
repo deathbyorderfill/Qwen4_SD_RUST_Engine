@@ -230,6 +230,15 @@ impl Module {
             ck(cuMemcpyHtoD_v2(d, &v as *const i32 as *const c_void, 4), "cuMemcpyHtoD")
         }
     }
+    /// write a __device__ variable of this module from raw bytes (synchronous)
+    pub fn set_global_bytes(&self, name: &str, v: &[u8]) -> Result<()> {
+        let c = CString::new(name).unwrap();
+        let (mut d, mut n) = (0 as CUdeviceptr, 0usize);
+        unsafe {
+            ck(cuModuleGetGlobal_v2(&mut d, &mut n, self.m, c.as_ptr()), &format!("cuModuleGetGlobal({name})"))?;
+            ck(cuMemcpyHtoD_v2(d, v.as_ptr() as *const c_void, v.len().min(n)), "cuMemcpyHtoD")
+        }
+    }
     pub fn func(&self, name: &str) -> Result<Func> {
         let c = CString::new(name).unwrap();
         let mut f = std::ptr::null_mut();
