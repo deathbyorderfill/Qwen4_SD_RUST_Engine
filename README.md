@@ -1,6 +1,6 @@
 Qwen4
 
-Zero-dependency Rust + custom Blackwell (`sm_121a`) CUDA inference engine built from scratch for **Qwen4-35B-A3B** + **DFlash2**. The default on DGX Spark is the 2.625-bpw **H32-SF4D64** expert format ([docs/H32_SF4D_2P6B.md](docs/H32_SF4D_2P6B.md)); NVFP4 checkpoints (**Qwen4-35B-A3B-NVFP4**, **Dark-Frost-35B-NVFP4**) also run, on a single **NVIDIA DGX Spark (GB10, 48 SMs, 24 MiB L2, 121.6 GiB unified LPDDR5X)**.
+Zero-dependency Rust + custom Blackwell (`sm_121a`) CUDA inference engine built from scratch for **Qwen4-35B-A3B** + **DFlash2**. The default on DGX Spark is the 2.625-bpw **H32-SF4D64** expert format ([sdworld/Qwen4-35B-A3B-H32-SF4D64](https://huggingface.co/sdworld/Qwen4-35B-A3B-H32-SF4D64) on Hugging Face); NVFP4 checkpoints (**Qwen4-35B-A3B-NVFP4**, **Dark-Frost-35B-NVFP4**) also run, on a single **NVIDIA DGX Spark (GB10, 48 SMs, 24 MiB L2, 121.6 GiB unified LPDDR5X)**.
 
 - **Zero third-party Rust crates** (`std` only) + hand-tuned `sm_121a` CUDA kernels.
 - **Cold boot in ~13–15 s** (`24×` faster than SGLang) with 8 concurrent **264k-context** slots.
@@ -99,8 +99,8 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 
 ### Optional Modes
 - **Native MTP (single checkpoint, no DFlash2):** set `FERRITE_SPEC=mtp FERRITE_SPEC_K=3` before `./scripts/deploy.sh`.
-- **2.625-Bit MoE (`H32-SF4D64`, recommended low-bit):** see [docs/H32_SF4D_2P6B.md](docs/H32_SF4D_2P6B.md) and [scripts/quantize_h32_sf4d.py](scripts/quantize_h32_sf4d.py).
-- **Legacy 2-Bit MoE (`H16-NVFP2-Dual-G8`):** see [docs/NVFP2_H16_D8.md](docs/NVFP2_H16_D8.md) and [scripts/quantize_h16_nvfp2_d8.py](scripts/quantize_h16_nvfp2_d8.py).
+- **2.625-Bit MoE (`H32-SF4D64`, recommended low-bit):** weights, quantizer and format notes are on Hugging Face: [sdworld/Qwen4-35B-A3B-H32-SF4D64](https://huggingface.co/sdworld/Qwen4-35B-A3B-H32-SF4D64) (`quantization/quantize_h32_sf4d.py`, `quantization/H32_SF4D_2P6B.md`). Download with `./scripts/download_models.sh nvfp2`.
+- **Legacy 2-Bit MoE (`H16-NVFP2-Dual-G8`):** quantizer and notes in the same Hugging Face repo ([`quantization/`](https://huggingface.co/sdworld/Qwen4-35B-A3B-H32-SF4D64/tree/main/quantization)).
 
 ## Verification & Self-Tests
 

@@ -3916,7 +3916,7 @@ TCCUX(2, 5) TCCUX(4, 4)
 
 // ============================================================================================================
 // Native H32-SF4D (2.375 bpw SF4D-32 & 2.625 bpw SF4D-64) Warp-Register LUT Fused MoE Decode & Tensor-Core Prefill
-// Canonical universal Gaussian Q2.6 uint8 4D magnitude codebooks (bit-identical to scripts/quantize_h32_sf4d.py)
+// Canonical universal Gaussian Q2.6 uint8 4D magnitude codebooks (bit-identical to quantization/quantize_h32_sf4d.py in the sdworld/Qwen4-35B-A3B-H32-SF4D64 Hugging Face repo)
 // ============================================================================================================
 __constant__ uint32_t SF4D_CB32[32] = {
     0x13131313u, 0x16173c16u, 0x1616163cu, 0x3c161817u, 0x173d1616u, 0x141c4648u, 0x471b1449u, 0x1b481a48u,
