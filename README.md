@@ -1,36 +1,32 @@
 Qwen4
 
-Zero-dependency Rust + custom Blackwell (`sm_121a`) CUDA inference engine built from scratch for **Qwen4-35B-A3B-NVFP4** (and compatible checkpoints such as **Dark-Frost-35B-NVFP4**) + **DFlash2** on a single **NVIDIA DGX Spark (GB10, 48 SMs, 24 MiB L2, 121.6 GiB unified LPDDR5X)**.
+Zero-dependency Rust + custom Blackwell (`sm_121a`) CUDA inference engine built from scratch for **Qwen4-35B-A3B** + **DFlash2**. The default on DGX Spark is the 2.625-bpw **H32-SF4D64** expert format ([docs/H32_SF4D_2P6B.md](docs/H32_SF4D_2P6B.md)); NVFP4 checkpoints (**Qwen4-35B-A3B-NVFP4**, **Dark-Frost-35B-NVFP4**) also run, on a single **NVIDIA DGX Spark (GB10, 48 SMs, 24 MiB L2, 121.6 GiB unified LPDDR5X)**.
 
 - **Zero third-party Rust crates** (`std` only) + hand-tuned `sm_121a` CUDA kernels.
-- **Cold boot in ~13 s** (`24×` faster than SGLang) with 8 concurrent **264k-context** slots.
+- **Cold boot in ~13–15 s** (`24×` faster than SGLang) with 8 concurrent **264k-context** slots.
 - **Bit-identical row-invariant greedy decode (`FERRITE_ROWINV=1`)**: speculative verify passes (`K = 2..31`) produce the exact same tokens and top-8 logits as 1-row `FERRITE_SPEC=off` decode (`test-rowseq` PASS, 0 flips).
 - **Lossless 0-TV sampled speculative decoding**: DDTree + TreeWY optimal deterministic tree coupling for `temperature > 0`.
 
-## Benchmarks (One DGX Spark GB10, 100% Lossless MX8 Defaults + `DFlash2 B=8`)
+## Benchmarks: SparkModelBench (one DGX Spark GB10, TP=1)
 
-Measured end-to-end over HTTP (512 output tokens, thinking off; AIME measured at `temperature=1.0, top_p=0.95, top_k=20`, thinking high, 3-seed mean; Aldrise numbers are recorded runs on the same DGX Spark GB10):
+Ferrite rows are full 7-lane SparkModelBench runs scored locally with the leaderboard's own `leaderboard/build.py` (not submitted). Other rows are the public [SparkModelBench leaderboard](https://enntity.github.io/sparkmodelbench/?model=Qwen4-35B-A3B) entries for Qwen4-35B-A3B as of 2026-12-15. Decode and stream columns are tok/s; C4 wall is the median staggered 4-agent wall time (lower is better).
 
-| Benchmark | Ferrite Base NVFP4 | Ferrite Dark-Frost (default) | Aldrise (recorded) |
-|---|---:|---:|---:|
-| **Cold Boot** | **~13.8 s** | **~13.8 s** | — |
-| **GSM8K-150 Accuracy** | **98.67%** (`148/150`) | **98.00%** (`147/150`) | — |
-| **`1k` coding** | **212.7 tok/s** (`221.8` `C=1`) | 187.7 tok/s (`195.1` `C=1`) | 164–206 tok/s |
-| **`1k` prose** | **119.2 tok/s** | 112.3 tok/s | 124–135 tok/s |
-| **`1k` editing** | 221.2 tok/s | **232.4 tok/s** | — |
-| **`128k` coding** | **220.0 tok/s** | 187.0 tok/s | — |
-| **`128k` prose** | **104.8 tok/s** | 101.2 tok/s | — |
-| **`128k` editing** | **234.3 tok/s** | 223.6 tok/s | — |
-| **`128k` prefill** | 6,384 tok/s (`6,535` 4k chunk) | 6,396 tok/s | 8,100–10,000 tok/s |
-| **`4-stream` aggregate** | **246.0 tok/s** | 237.1 tok/s | — |
-| **`8-stream` aggregate** | **317.4 tok/s** | 293.4 tok/s | — |
-| **AIME high-effort (`T=1.0, p=0.95, k=20`)** | **222.7 tok/s** (peak `228.7`) | 187.2 tok/s | 247.5 tok/s (16k out) |
+| Entry | Total | Code | Code checks | Prose | Struct. | Prefill 8K | Prefill 128K | Prefill 256K | 1 stream | 4 streams | 8 streams | C4 wall (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| aldrise-v81 (#1) | 92.8 | 276 | 5/5 | 135 | 413 | 15,115 | 15,454 | 14,928 | 181 | 307 | 424 | 11.8 |
+| aldrise-v80 | 92.3 | 285 | 4/5 | 158 | 455 | 14,012 | 15,041 | 14,608 | 190 | 336 | 498 | 11.6 |
+| theapathy-v133 | 87.9 | 195 | 5/5 | 111 | 441 | 11,691 | 11,345 | 10,338 | 169 | 316 | 472 | 15.4 |
+| sparkqwen-093 | 86.3 | 203 | 5/5 | 120 | 447 | 10,322 | 10,032 | 8,721 | 156 | 289 | 423 | 14.1 |
+| aldrise-v592 | 85.1 | 232 | 5/5 | 124 | 408 | 9,686 | 9,762 | 9,364 | 166 | 317 | 464 | 16.5 |
+| theapathy-v132 | 84.0 | 198 | 5/5 | 112 | 507 | 9,652 | 8,559 | 7,998 | 157 | 283 | 439 | 16.5 |
+| **ferrite round 5, H32-SF4D64 (default)** | **83.6** | 256 | 5/5 | 137 | 367 | 8,128 | 7,411 | 7,115 | 200 | **376** | 492 | 15.1 |
+| aldrise-v59 | 83.1 | 229 | 5/5 | 121 | 416 | 7,884 | 7,613 | 7,065 | 176 | 305 | 434 | 17.2 |
+| lex4-mma21 | 82.8 | 198 | 5/5 | 120 | 359 | 8,354 | 7,950 | 7,270 | 119 | 286 | 372 | 15.4 |
+| swift-getaway | 82.4 | 230 | 5/5 | 123 | 409 | 9,320 | 9,247 | 8,866 | 154 | 304 | 425 | 16.9 |
+| ferrite round 4, H32-SF4D64 | 81.4 | 260 | 5/5 | 138 | 367 | 6,924 | 6,335 | 6,090 | 200 | 354 | 459 | 16.8 |
+| ferrite round 4, NVFP4 experts | 77.9 | 192 | 4/5 | 112 | 278 | 7,384 | 6,611 | 6,441 | 142 | 275 | 401 | 18.0 |
 
-![Ferrite Base NVFP4 & Dark-Frost vs Aldrise](bench/ferrite_base_vs_darkfrost_vs_aldrise.png)
-
-### Optimization Progress (Before vs After)
-
-![Before vs After Benchmark Comparison](bench/ferrite_opt_before_vs_after.png)
+Round 5 pillars: quality 20.0, fidelity 19.5, C4 16.7, prefill 10.7, decode 9.7, concurrency 6.9. Every round passes `test-rowseq`, `test-prefilldet` and `q4-oracle` (618/708) with bit-identical outputs to the previous round. Per-round changes and measurements: [docs/SF4D_COMBINED_2026-12-14.md](docs/SF4D_COMBINED_2026-12-14.md).
 
 ## Architecture & Key Optimizations
 

@@ -444,8 +444,17 @@ fn score_job(m: &mut Model, si: usize, r: &GenRequest, mmax: usize, maxpos: usiz
     let n = p.len();
     if n == 0 { return Err("empty prompt".into()); }
     if n >= maxpos { return Err(format!("prompt of {n} tokens (limit {})", maxpos - 1).into()); }
-    let vcap = m.bat.as_ref().unwrap().vcap;
     m.reset_slot(si)?;
+    // prompt scoring reads every row's final hidden state: no FERRITE_PF_TAIL skip anywhere in this job
+    m.keep_final = true;
+    let res = score_job_inner(m, si, r, mmax, maxpos, cancel, t0, n);
+    m.keep_final = false;
+    res
+}
+
+fn score_job_inner(m: &mut Model, si: usize, r: &GenRequest, mmax: usize, maxpos: usize, cancel: &AtomicBool, t0: Instant, n: usize) -> Result<ScoreOut, Box<dyn std::error::Error>> {
+    let p = &r.prompt;
+    let vcap = m.bat.as_ref().unwrap().vcap;
     let mut out = ScoreOut { prompt: Vec::with_capacity(n), ..Default::default() };
     let mut cur = None;
     let mut cur_row = 0usize;

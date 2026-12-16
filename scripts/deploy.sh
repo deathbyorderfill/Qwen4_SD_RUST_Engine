@@ -2,7 +2,7 @@
 # Launch ferrite-qwen4 with strictly segregated hardware (DGX Spark vs RTX 5090) & MoE format (NVFP4 vs NVFP2/SF4D) presets.
 #
 # DGX Spark GB10 (sm_121a, 121.6 GiB unified, PLE on GPU, 8x264k slots):
-#   ./scripts/deploy.sh                   # default: darkfrost (NVFP4) if present, else base (NVFP4)
+#   ./scripts/deploy.sh                   # default: nvfp2-spark-fast (H32-SF4D64, round-5 switches) if present, else darkfrost, else base
 #   ./scripts/deploy.sh darkfrost         # DGX Spark + Dark-Frost-35B-NVFP4       (strict FERRITE_MOE_MODE=nvfp4)
 #   ./scripts/deploy.sh base              # DGX Spark + Qwen4-35B-A3B-NVFP4        (strict FERRITE_MOE_MODE=nvfp4; alias: nvfp4)
 #   ./scripts/deploy.sh nvfp2-spark       # DGX Spark + Qwen4-35B-A3B-H32-SF4D64   (strict FERRITE_MOE_MODE=nvfp2; alias: nvfp2)
@@ -19,6 +19,10 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN="${FERRITE_BIN:-$ROOT_DIR/target/release/ferrite-qwen4}"
 
 PRESET="${1:-${FERRITE_PRESET:-auto}}"
+# Default on DGX Spark (2026-12-15): H32-SF4D64 + round-5 switches (nvfp2-spark-fast) when that model is present.
+if [[ "$PRESET" == auto && -z "${FERRITE_MODEL:-}" ]] && { [[ -d "$HOME/models/Qwen4-35B-A3B-H32-SF4D64" ]] || [[ -d "/workspace/models/Qwen4-35B-A3B-H32-SF4D64" ]]; }; then
+    PRESET=nvfp2-spark-fast
+fi
 TARGET_HW="DGX Spark (sm_121a)"
 BUILD_ARCH="${FERRITE_ARCH:-sm_121a}"
 
@@ -60,6 +64,10 @@ case "$PRESET" in
         export FERRITE_PF="${FERRITE_PF:-1}" FERRITE_ATTN_PF="${FERRITE_ATTN_PF:-1}" FERRITE_SFF="${FERRITE_SFF:-3}"
         # round 3 (2026-12-15): work-stealing fused experts (SFF=3), 32-row passes on small-M kernels, GDN/HC-wb/coalesced early loads
         export FERRITE_SMALLM32="${FERRITE_SMALLM32:-1}" FERRITE_GDN_PF="${FERRITE_GDN_PF:-3}" FERRITE_HCWB_PF="${FERRITE_HCWB_PF:-1}" FERRITE_COAL_XB="${FERRITE_COAL_XB:-1}"
+        export FERRITE_HCF="${FERRITE_HCF:-31}" FERRITE_HCF_DW="${FERRITE_HCF_DW:-3}"
+        # round 5 (2026-12-15, docs/SF4D_COMBINED_2026-12-14.md): prefill expert staging, bulk-copy MXFP8 GEMMs (+1.35 GiB),
+        # stream-grouped HC up + fused mixer epilogue, GDN v-conv in WY prep, last-layer tail skip on no-logits chunks (all bit-identical)
+        export FERRITE_PFX="${FERRITE_PFX:-3}" FERRITE_GX3="${FERRITE_GX3:-3}" FERRITE_HCG="${FERRITE_HCG:-3}" FERRITE_PF_TAIL="${FERRITE_PF_TAIL:-1}" FERRITE_GDN_CF="${FERRITE_GDN_CF:-8}"
         export FERRITE_HCDN2="${FERRITE_HCDN2:-5}" FERRITE_GDN_FAST="${FERRITE_GDN_FAST:-511}" FERRITE_QSA_XR="${FERRITE_QSA_XR:-1}" FERRITE_QSA_KEYS_MIB="${FERRITE_QSA_KEYS_MIB:-16}"
         export FERRITE_DF_SURV_TAU="${FERRITE_DF_SURV_TAU:-0.3}" FERRITE_DF_MIN_KEEP="${FERRITE_DF_MIN_KEEP:-2}" FERRITE_ALT_TAIL1="${FERRITE_ALT_TAIL1:-1}" FERRITE_ALT_GAP_MS="${FERRITE_ALT_GAP_MS:-1700}"
         ;;
