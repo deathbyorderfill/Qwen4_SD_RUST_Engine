@@ -3708,13 +3708,37 @@ __device__ __forceinline__ uint32_t sc2(uint32_t u, float e) {
     const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
     return pk2(e * f.x, e * f.y);
 }
+__device__ __forceinline__ float conv_tap4(float x0, float x1, float x2, float x3, float w0, float w1, float w2, float w3) {
+    float acc = w0 * x0; acc += w1 * x1; acc += w2 * x2; acc += w3 * x3;
+    return acc / (1.0f + expf(-acc));
+}
+__device__ __forceinline__ void unpk4(uint2 u, float* f) {
+    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
+}
+// pf-gdn FERRITE_GDN_CF: the depthwise conv evaluated inside the WY prep. Row r of the conv input is P[r] inside the segment
+// and conv state row (r - sr0 + 3) before it (the same X = [st0, st1, st2, P...] window gdn_conv_par_f uses); the output is
+// rounded to bf16 exactly where gdn_conv_par_f stores act, so prep sees the same values without act ever being stored.
+__device__ __forceinline__ const bf16* cf_row(const bf16* __restrict__ P, const bf16* __restrict__ cst, int r, int sr0) {
+    return r >= sr0 ? P + (size_t)r * SD : cst + (size_t)(r - sr0 + 3) * SD;
+}
+__device__ __forceinline__ float cf_rb(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+__device__ __forceinline__ void cf_w16(const bf16* __restrict__ cw, int c, float* w) {
+    const uint4 wa = *reinterpret_cast<const uint4*>(cw + c * 4), wb = *reinterpret_cast<const uint4*>(cw + c * 4 + 8);
+    unpk4(make_uint2(wa.x, wa.y), w); unpk4(make_uint2(wa.z, wa.w), w + 4); unpk4(make_uint2(wb.x, wb.y), w + 8); unpk4(make_uint2(wb.z, wb.w), w + 12);
+}
 // FERRITE_GDN_FAST glue-optimised copy (flags F in chunks[4*ci+3]; same math, same operation order per value)
 // Kernel 1f: gdn_wy_prep_f — grid (32, nchunks) x 128, dyn smem = 47104 B (46 KB -> 2 blocks/SM!)
+// CF: 0 = act holds the conv output; 1 = act is P (conv of q/k/v here); 2 = act holds the conv output of q/k only, v is
+// convolved here from Pv; 3 = act holds the conv output of k only, q and v are convolved here from Pv
+template <int CF = 0>
 static __device__ __forceinline__ void wy_prep_body(const int ci,
         const bf16* __restrict__ act, const float* __restrict__ qbuf, const float* __restrict__ kbuf,
         const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunks,
         bf16* __restrict__ wy_W, bf16* __restrict__ wy_U, bf16* __restrict__ wy_A,
-        bf16* __restrict__ wy_Kdec, bf16* __restrict__ wy_Qs, float* __restrict__ wy_gs) {
+        bf16* __restrict__ wy_Kdec, bf16* __restrict__ wy_Qs, float* __restrict__ wy_gs,
+        const bf16* __restrict__ cst = nullptr, const bf16* __restrict__ cw = nullptr, int sr0 = 0, const bf16* __restrict__ Pv = nullptr) {
     const int hv = blockIdx.x, hk = hv / GDN_VPK;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     const int r0 = chunks[4 * ci], cn = chunks[4 * ci + 1], F = chunks[4 * ci + 3];
@@ -3732,7 +3756,55 @@ static __device__ __forceinline__ void wy_prep_body(const int ci,
     float* sexp_end = sexp_g + 64;
 
     float* sks = reinterpret_cast<float*>(raw_sm + 34816);   // free gap in phase 1; moved to sexp_end before phase 2
-    if ((F & 16) && (F & 256)) {
+    if (CF == 1 || CF == 3) {
+        // act = conv(P) (act points at P here; CF 3: q from Pv, k = act as stored). Warp w owns rows 16w..16w+15 (a 3-row sliding window per lane); per row the
+        // same lane layout, shuffle tree and stores as the F & 16 path below
+        const int tw0 = warp * 16, cq = hk * 128 + lane * 4, ck = 2048 + hk * 128 + lane * 4;
+        float wq[16], wk[16];
+        cf_w16(cw, cq, wq); if (CF == 1) cf_w16(cw, ck, wk);
+        uint2 qw_[19], kw_[19];
+        const bf16* __restrict__ QS = CF == 1 ? act : Pv;
+#pragma unroll
+        for (int x = 0; x < 19; x++) {
+            const int t = tw0 - 3 + x;
+            if (t < cn) {
+                qw_[x] = *reinterpret_cast<const uint2*>(cf_row(QS, cst, r0 + t, sr0) + cq);
+                if (CF == 1) kw_[x] = *reinterpret_cast<const uint2*>(cf_row(act, cst, r0 + t, sr0) + ck);
+                else kw_[x] = x >= 3 ? *reinterpret_cast<const uint2*>(act + (size_t)(r0 + t) * SD + ck) : make_uint2(0u, 0u);
+            } else { qw_[x] = make_uint2(0u, 0u); kw_[x] = make_uint2(0u, 0u); }
+        }
+#pragma unroll
+        for (int it = 0; it < 16; it++) {
+            const int t = tw0 + it, j = lane;
+            uint2 kq = make_uint2(0u, 0u), qq = make_uint2(0u, 0u);
+            if (t < cn) {
+                float x0[4], x1[4], x2[4], x3[4], qv[4], kv[4];
+                unpk4(qw_[it], x0); unpk4(qw_[it + 1], x1); unpk4(qw_[it + 2], x2); unpk4(qw_[it + 3], x3);
+#pragma unroll
+                for (int e = 0; e < 4; e++) qv[e] = cf_rb(conv_tap4(x0[e], x1[e], x2[e], x3[e], wq[4 * e], wq[4 * e + 1], wq[4 * e + 2], wq[4 * e + 3]));
+                if (CF == 1) {
+                    unpk4(kw_[it], x0); unpk4(kw_[it + 1], x1); unpk4(kw_[it + 2], x2); unpk4(kw_[it + 3], x3);
+#pragma unroll
+                    for (int e = 0; e < 4; e++) kv[e] = cf_rb(conv_tap4(x0[e], x1[e], x2[e], x3[e], wk[4 * e], wk[4 * e + 1], wk[4 * e + 2], wk[4 * e + 3]));
+                } else unpk4(kw_[it + 3], kv);
+                const float2 q0 = make_float2(qv[0], qv[1]), q1 = make_float2(qv[2], qv[3]);
+                const float2 k0 = make_float2(kv[0], kv[1]), k1 = make_float2(kv[2], kv[3]);
+                float qss = q0.x * q0.x + q0.y * q0.y + q1.x * q1.x + q1.y * q1.y;
+                float kss = k0.x * k0.x + k0.y * k0.y + k1.x * k1.x + k1.y * k1.y;
+                for (int o = 16; o > 0; o >>= 1) {
+                    qss += __shfl_xor_sync(0xffffffffu, qss, o);
+                    kss += __shfl_xor_sync(0xffffffffu, kss, o);
+                }
+                const float qs = rsqrtf(qss + 1e-6f) * 0.08838834764831845f;
+                const float ks = rsqrtf(kss + 1e-6f);
+                kq = make_uint2(pk2(k0.x * ks, k0.y * ks), pk2(k1.x * ks, k1.y * ks));
+                qq = make_uint2(pk2(q0.x * qs, q0.y * qs), pk2(q1.x * qs, q1.y * qs));
+                if (j == 0) sks[t] = ks;
+            }
+            *reinterpret_cast<uint2*>(sK + t * S128 + j * 4) = kq;
+            *reinterpret_cast<uint2*>(sQ + t * S128 + j * 4) = qq;
+        }
+    } else if ((F & 16) && (F & 256)) {
         // FERRITE_GDN_FAST & 256 (opt-pre): the same as below, but all 16 rows' q/k words of this thread are loaded first
         // (32 independent loads in flight instead of 16 dependent rounds); identical arithmetic
         uint2 qr_[16], kr_[16];
@@ -4130,7 +4202,56 @@ static __device__ __forceinline__ void wy_prep_body(const int ci,
     // Phase 2: sKT[0..18432) and sVT[18432..36864) reuse sK+sL without touching sM[36864..46080)!
     bf16* sKT = reinterpret_cast<bf16*>(raw_sm);
     bf16* sVT = sKT + 128 * S64;
-    if ((F & 16) && (F & 256)) {
+    if (CF) {
+        // raw k/v columns of 32 rows + the 3 rows before them, conv per row with a sliding window (same values as act)
+        const bf16* __restrict__ PV = CF == 1 ? act : Pv;
+        const int ckc = 2048 + hk * 128 + tid, cvc = 4096 + hv * 128 + tid;
+        float wk0 = 0.f, wk1 = 0.f, wk2 = 0.f, wk3 = 0.f;
+        if (CF == 1) { wk0 = ld(cw + ckc * 4); wk1 = ld(cw + ckc * 4 + 1); wk2 = ld(cw + ckc * 4 + 2); wk3 = ld(cw + ckc * 4 + 3); }
+        const float wv0 = ld(cw + cvc * 4), wv1 = ld(cw + cvc * 4 + 1), wv2 = ld(cw + cvc * 4 + 2), wv3 = ld(cw + cvc * 4 + 3);
+        float kp[3], vp[3];
+#pragma unroll
+        for (int x = 0; x < 3; x++) {
+            if (CF == 1) kp[x] = ld(cf_row(act, cst, r0 - 3 + x, sr0) + ckc); else kp[x] = 0.f;
+            vp[x] = ld(cf_row(PV, cst, r0 - 3 + x, sr0) + cvc);
+        }
+#pragma unroll 1
+        for (int tb = 0; tb < 16; tb += 8) {
+            bf16 kraw[32], vraw[32];
+#pragma unroll
+            for (int x = 0; x < 32; x++) {
+                const int t = tb * 4 + x;
+                if (t < cn) {
+                    kraw[x] = act[(size_t)(r0 + t) * SD + ckc];
+                    vraw[x] = PV[(size_t)(r0 + t) * SD + cvc];
+                } else { kraw[x] = __float2bfloat16_rn(0.f); vraw[x] = kraw[x]; }
+            }
+#pragma unroll
+            for (int q = 0; q < 8; q++) {
+                const int tq = tb + q;
+                float kv[4], vv[4];
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const int t = tq * 4 + e;
+                    const float kx = __bfloat162float(kraw[q * 4 + e]), vx = __bfloat162float(vraw[q * 4 + e]);
+                    kv[e] = 0.f; vv[e] = 0.f;
+                    if (t < cn) {
+                        const float ka = CF == 1 ? cf_rb(conv_tap4(kp[0], kp[1], kp[2], kx, wk0, wk1, wk2, wk3)) : kx;
+                        const float va = cf_rb(conv_tap4(vp[0], vp[1], vp[2], vx, wv0, wv1, wv2, wv3));
+                        const float bt = sbeta[t];
+                        const float bg = bt * sexp_g[t];
+                        const float kf = ka * sexp_end[t];
+                        kv[e] = bg * kf;
+                        vv[e] = bt * va;
+                    }
+                    if (CF == 1) { kp[0] = kp[1]; kp[1] = kp[2]; kp[2] = kx; }
+                    vp[0] = vp[1]; vp[1] = vp[2]; vp[2] = vx;
+                }
+                *reinterpret_cast<uint2*>(sKT + tid * S64 + tq * 4) = make_uint2(pk2(kv[0], kv[1]), pk2(kv[2], kv[3]));
+                *reinterpret_cast<uint2*>(sVT + tid * S64 + tq * 4) = make_uint2(pk2(vv[0], vv[1]), pk2(vv[2], vv[3]));
+            }
+        }
+    } else if ((F & 16) && (F & 256)) {
         // FERRITE_GDN_FAST & 256: raw k/v of 8 token quads loaded before any use (64 loads in flight), identical arithmetic
 #pragma unroll 1
         for (int tb = 0; tb < 16; tb += 8) {
@@ -4551,6 +4672,201 @@ extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_combo_f_h16(
     else wy_prep_body(blockIdx.y - nry, act, qbuf, kbuf, gbuf, bbuf, chunksP, pW, pU, pA, pKdec, pQs, pgs);
 }
 
+// pf-gdn FERRITE_GDN_CF & 1: prep / combo with the conv fused into the prep (act = P = gdn_proj output; cst = this slot's conv
+// state, sr0 = first row of the (single) segment). The recurrence half is the unchanged gdn_wy_combo_f_h16 code.
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_prep_cf(
+        const bf16* __restrict__ P, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunks,
+        bf16* __restrict__ wy_W, bf16* __restrict__ wy_U, bf16* __restrict__ wy_A,
+        bf16* __restrict__ wy_Kdec, bf16* __restrict__ wy_Qs, float* __restrict__ wy_gs,
+        const bf16* __restrict__ cst, const bf16* __restrict__ cw, int sr0) { PDL_ENTRY
+    wy_prep_body<1>(blockIdx.y, P, nullptr, nullptr, gbuf, bbuf, chunks, wy_W, wy_U, wy_A, wy_Kdec, wy_Qs, wy_gs, cst, cw, sr0);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_combo_cf_h16(
+        const bf16* __restrict__ P, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunksP,
+        bf16* __restrict__ pW, bf16* __restrict__ pU, bf16* __restrict__ pA, bf16* __restrict__ pKdec, bf16* __restrict__ pQs, float* __restrict__ pgs,
+        const bf16* __restrict__ rW, const bf16* __restrict__ rU, const bf16* __restrict__ rA,
+        const bf16* __restrict__ rKdec, const bf16* __restrict__ rQs, const float* __restrict__ rgs,
+        const int* __restrict__ chunksR, const int* __restrict__ seg_ch,
+        __half* __restrict__ state, bf16* __restrict__ ybuf, int nry,
+        float* __restrict__ carry, int cbase, int rnd, int last,
+        const bf16* __restrict__ cst, const bf16* __restrict__ cw, int sr0) { PDL_ENTRY
+    if ((int)blockIdx.y < nry) wy_recur_body<__half>(blockIdx.y, rW, rU, rA, rKdec, rQs, rgs, chunksR, seg_ch, state, nullptr, ybuf, 0, carry, cbase, rnd, last);
+    else wy_prep_body<1>(blockIdx.y - nry, P, nullptr, nullptr, gbuf, bbuf, chunksP, pW, pU, pA, pKdec, pQs, pgs, cst, cw, sr0);
+}
+// FERRITE_GDN_CF & 2: hcf_gpost_pack (kernels/hcf.cu, FERRITE_HCF bit 16) for one (row, head) per warp, the same code line by line
+__device__ __forceinline__ uint32_t cfp_cvt_f32x4_e4m3x4(float f0, float f1, float f2, float f3) {
+    unsigned short lo, hi;
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(f1), "f"(f0));
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(f3), "f"(f2));
+    return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+__device__ __forceinline__ void cfp_bf2f(uint32_t packed, float& f0, float& f1) {
+    f0 = __uint_as_float(packed << 16);
+    f1 = __uint_as_float(packed & 0xffff0000u);
+}
+__device__ __forceinline__ uint32_t cfp_ue8m0_from_amax(float am, float& inv) {
+    if (am <= 0.f) { inv = 0.f; return 127u; }
+    uint32_t u = (__float_as_uint(am * (1.0f / 448.0f)) + 0x007fffffu) >> 23;
+    if (u < 1u) u = 1u;
+    if (u > 254u) u = 254u;
+    inv = __uint_as_float((254u - u) << 23);
+    return u;
+}
+__device__ __forceinline__ float cfp_bfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+__device__ __forceinline__ void cfp_post_item(const bf16* __restrict__ ybuf, const bf16* __restrict__ z, const bf16* __restrict__ normw,
+        uint8_t* __restrict__ xq, uint8_t* __restrict__ xs, const int r, const int hv, const int lane) {
+    const size_t off = (size_t)r * 4096 + hv * 128 + lane * 4;
+    const uint2 yr = *reinterpret_cast<const uint2*>(ybuf + off);
+    const float2 y0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.x));
+    const float2 y1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.y));
+    const uint2 zr = *reinterpret_cast<const uint2*>(z + off);
+    const float2 z0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.x));
+    const float2 z1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.y));
+    float yss = y0.x * y0.x + y0.y * y0.y + y1.x * y1.x + y1.y * y1.y;
+    for (int o = 16; o > 0; o >>= 1) yss += __shfl_xor_sync(0xffffffffu, yss, o);
+    const float rinv = rsqrtf(yss / 128.0f + 1e-6f);
+    const uint2 nwr = *reinterpret_cast<const uint2*>(normw + lane * 4);
+    const float2 nw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwr.x));
+    const float2 nw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwr.y));
+    const __nv_bfloat162 o01 = __floats2bfloat162_rn(
+        cfp_bfr(cfp_bfr(y0.x * rinv) * nw0.x) / (1.0f + __expf(-z0.x)),
+        cfp_bfr(cfp_bfr(y0.y * rinv) * nw0.y) / (1.0f + __expf(-z0.y)));
+    const __nv_bfloat162 o23 = __floats2bfloat162_rn(
+        cfp_bfr(cfp_bfr(y1.x * rinv) * nw1.x) / (1.0f + __expf(-z1.x)),
+        cfp_bfr(cfp_bfr(y1.y * rinv) * nw1.y) / (1.0f + __expf(-z1.y)));
+    uint2 ov; ov.x = *reinterpret_cast<const uint32_t*>(&o01); ov.y = *reinterpret_cast<const uint32_t*>(&o23);
+    float v[4];
+    cfp_bf2f(ov.x, v[0], v[1]); cfp_bf2f(ov.y, v[2], v[3]);
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    float inv;
+    const uint32_t sc = cfp_ue8m0_from_amax(am, inv);
+    *reinterpret_cast<uint32_t*>(xq + off) = cfp_cvt_f32x4_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+    if ((lane & 7) == 0) xs[off >> 5] = (uint8_t)sc;
+}
+// combo_cf + the post of the rows [pr0, pr0 + prn) (the previous wave): blocks y >= nry + ncp, one (row, head) item per warp
+// in a grid-stride loop over the post blocks. grid (32, nry + ncp + npy) x 128
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_combo_cfp_h16(
+        const bf16* __restrict__ P, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunksP,
+        bf16* __restrict__ pW, bf16* __restrict__ pU, bf16* __restrict__ pA, bf16* __restrict__ pKdec, bf16* __restrict__ pQs, float* __restrict__ pgs,
+        const bf16* __restrict__ rW, const bf16* __restrict__ rU, const bf16* __restrict__ rA,
+        const bf16* __restrict__ rKdec, const bf16* __restrict__ rQs, const float* __restrict__ rgs,
+        const int* __restrict__ chunksR, const int* __restrict__ seg_ch,
+        __half* __restrict__ state, bf16* __restrict__ ybuf, int nry,
+        float* __restrict__ carry, int cbase, int rnd, int last,
+        const bf16* __restrict__ cst, const bf16* __restrict__ cw, int sr0,
+        int ncp, const bf16* __restrict__ z, const bf16* __restrict__ normw, uint8_t* __restrict__ xq, uint8_t* __restrict__ xs, int pr0, int prn) { PDL_ENTRY
+    const int by = blockIdx.y;
+    if (by < nry) wy_recur_body<__half>(by, rW, rU, rA, rKdec, rQs, rgs, chunksR, seg_ch, state, nullptr, ybuf, 0, carry, cbase, rnd, last);
+    else if (by < nry + ncp) wy_prep_body<1>(by - nry, P, nullptr, nullptr, gbuf, bbuf, chunksP, pW, pU, pA, pKdec, pQs, pgs, cst, cw, sr0);
+    else {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int nw = (gridDim.y - nry - ncp) * gridDim.x * 4;
+        for (int it = ((by - nry - ncp) * gridDim.x + blockIdx.x) * 4 + warp; it < prn * 32; it += nw)
+            cfp_post_item(ybuf, z, normw, xq, xs, pr0 + (it >> 5), it & 31, lane);
+    }
+}
+// FERRITE_GDN_CF & 4: gdn_conv_par_f's d >= 3 rows as one (row, 512-channel block) item per block-iteration (rows
+// [cr0, cr0 + crn) must lie 3+ rows inside the segment, so neither the conv state nor curb is touched)
+__device__ __forceinline__ void cfc_conv_item(const bf16* __restrict__ P, const bf16* __restrict__ cw, bf16* __restrict__ act, const int r, const int c) {
+    const uint4 wa = *reinterpret_cast<const uint4*>(cw + c * 4), wb = *reinterpret_cast<const uint4*>(cw + c * 4 + 8);
+    float w[16];
+    unpk4(make_uint2(wa.x, wa.y), w); unpk4(make_uint2(wa.z, wa.w), w + 4); unpk4(make_uint2(wb.x, wb.y), w + 8); unpk4(make_uint2(wb.z, wb.w), w + 12);
+    const uint2 b3 = *reinterpret_cast<const uint2*>(P + (size_t)r * SD + c);
+    const uint2 b2 = *reinterpret_cast<const uint2*>(P + (size_t)(r - 1) * SD + c);
+    const uint2 b1 = *reinterpret_cast<const uint2*>(P + (size_t)(r - 2) * SD + c);
+    const uint2 b0 = *reinterpret_cast<const uint2*>(P + (size_t)(r - 3) * SD + c);
+    float x0[4], x1[4], x2[4], x3[4], o[4];
+    unpk4(b0, x0); unpk4(b1, x1); unpk4(b2, x2); unpk4(b3, x3);
+#pragma unroll
+    for (int e = 0; e < 4; e++) o[e] = conv_tap4(x0[e], x1[e], x2[e], x3[e], w[4 * e], w[4 * e + 1], w[4 * e + 2], w[4 * e + 3]);
+    *reinterpret_cast<uint2*>(act + (size_t)r * SD + c) = make_uint2(pk2(o[0], o[1]), pk2(o[2], o[3]));
+}
+// recurrence of wave w + prep of wave w+1 (from act, as gdn_wy_combo_f_h16) + conv of the rows [cr0, cr0 + crn) (wave w+2) +
+// optional post (FERRITE_GDN_CF & 2) of rows [pr0, pr0 + prn). grid (32, nry + ncp + ncy + npy) x 128
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_combo_cx_h16(
+        const bf16* __restrict__ act, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunksP,
+        bf16* __restrict__ pW, bf16* __restrict__ pU, bf16* __restrict__ pA, bf16* __restrict__ pKdec, bf16* __restrict__ pQs, float* __restrict__ pgs,
+        const bf16* __restrict__ rW, const bf16* __restrict__ rU, const bf16* __restrict__ rA,
+        const bf16* __restrict__ rKdec, const bf16* __restrict__ rQs, const float* __restrict__ rgs,
+        const int* __restrict__ chunksR, const int* __restrict__ seg_ch,
+        __half* __restrict__ state, bf16* __restrict__ ybuf, int nry,
+        float* __restrict__ carry, int cbase, int rnd, int last,
+        int ncp, const bf16* __restrict__ P, const bf16* __restrict__ cw, bf16* __restrict__ actw, int ncy, int cr0, int crn,
+        const bf16* __restrict__ z, const bf16* __restrict__ normw, uint8_t* __restrict__ xq, uint8_t* __restrict__ xs, int pr0, int prn) { PDL_ENTRY
+    const int by = blockIdx.y;
+    if (by < nry) wy_recur_body<__half>(by, rW, rU, rA, rKdec, rQs, rgs, chunksR, seg_ch, state, nullptr, ybuf, 0, carry, cbase, rnd, last);
+    else if (by < nry + ncp) wy_prep_body(by - nry, act, nullptr, nullptr, gbuf, bbuf, chunksP, pW, pU, pA, pKdec, pQs, pgs);
+    else if (by < nry + ncp + ncy) {
+        // item = (row, 512-channel block): 16 per row, thread = 4 channels
+        const int nb = ncy * gridDim.x;
+        for (int it = (by - nry - ncp) * gridDim.x + blockIdx.x; it < crn * 16; it += nb)
+            cfc_conv_item(P, cw, actw, cr0 + (it >> 4), (it & 15) * 512 + threadIdx.x * 4);
+    } else {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int nw = (gridDim.y - nry - ncp - ncy) * gridDim.x * 4;
+        for (int it = ((by - nry - ncp - ncy) * gridDim.x + blockIdx.x) * 4 + warp; it < prn * 32; it += nw)
+            cfp_post_item(ybuf, z, normw, xq, xs, pr0 + (it >> 5), it & 31, lane);
+    }
+}
+// FERRITE_GDN_CF & 8: q/k conv by gdn_conv_par_f (channels < 4096 only), v conv inside the prep (one evaluation per element)
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_prep_cv(
+        const bf16* __restrict__ act, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunks,
+        bf16* __restrict__ wy_W, bf16* __restrict__ wy_U, bf16* __restrict__ wy_A,
+        bf16* __restrict__ wy_Kdec, bf16* __restrict__ wy_Qs, float* __restrict__ wy_gs,
+        const bf16* __restrict__ cst, const bf16* __restrict__ cw, int sr0, const bf16* __restrict__ P) { PDL_ENTRY
+    wy_prep_body<2>(blockIdx.y, act, nullptr, nullptr, gbuf, bbuf, chunks, wy_W, wy_U, wy_A, wy_Kdec, wy_Qs, wy_gs, cst, cw, sr0, P);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_combo_cv_h16(
+        const bf16* __restrict__ act, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunksP,
+        bf16* __restrict__ pW, bf16* __restrict__ pU, bf16* __restrict__ pA, bf16* __restrict__ pKdec, bf16* __restrict__ pQs, float* __restrict__ pgs,
+        const bf16* __restrict__ rW, const bf16* __restrict__ rU, const bf16* __restrict__ rA,
+        const bf16* __restrict__ rKdec, const bf16* __restrict__ rQs, const float* __restrict__ rgs,
+        const int* __restrict__ chunksR, const int* __restrict__ seg_ch,
+        __half* __restrict__ state, bf16* __restrict__ ybuf, int nry,
+        float* __restrict__ carry, int cbase, int rnd, int last,
+        const bf16* __restrict__ cst, const bf16* __restrict__ cw, int sr0, const bf16* __restrict__ P) { PDL_ENTRY
+    if ((int)blockIdx.y < nry) wy_recur_body<__half>(blockIdx.y, rW, rU, rA, rKdec, rQs, rgs, chunksR, seg_ch, state, nullptr, ybuf, 0, carry, cbase, rnd, last);
+    else wy_prep_body<2>(blockIdx.y - nry, act, nullptr, nullptr, gbuf, bbuf, chunksP, pW, pU, pA, pKdec, pQs, pgs, cst, cw, sr0, P);
+}
+// FERRITE_GDN_CF & 16: k conv by gdn_conv_par_f (channels 2048..4095 only), q and v convolved inside the prep
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_prep_cq(
+        const bf16* __restrict__ act, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunks,
+        bf16* __restrict__ wy_W, bf16* __restrict__ wy_U, bf16* __restrict__ wy_A,
+        bf16* __restrict__ wy_Kdec, bf16* __restrict__ wy_Qs, float* __restrict__ wy_gs,
+        const bf16* __restrict__ cst, const bf16* __restrict__ cw, int sr0, const bf16* __restrict__ P) { PDL_ENTRY
+    wy_prep_body<3>(blockIdx.y, act, nullptr, nullptr, gbuf, bbuf, chunks, wy_W, wy_U, wy_A, wy_Kdec, wy_Qs, wy_gs, cst, cw, sr0, P);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) gdn_wy_combo_cq_h16(
+        const bf16* __restrict__ act, const float* __restrict__ gbuf, const float* __restrict__ bbuf, const int* __restrict__ chunksP,
+        bf16* __restrict__ pW, bf16* __restrict__ pU, bf16* __restrict__ pA, bf16* __restrict__ pKdec, bf16* __restrict__ pQs, float* __restrict__ pgs,
+        const bf16* __restrict__ rW, const bf16* __restrict__ rU, const bf16* __restrict__ rA,
+        const bf16* __restrict__ rKdec, const bf16* __restrict__ rQs, const float* __restrict__ rgs,
+        const int* __restrict__ chunksR, const int* __restrict__ seg_ch,
+        __half* __restrict__ state, bf16* __restrict__ ybuf, int nry,
+        float* __restrict__ carry, int cbase, int rnd, int last,
+        const bf16* __restrict__ cst, const bf16* __restrict__ cw, int sr0, const bf16* __restrict__ P) { PDL_ENTRY
+    if ((int)blockIdx.y < nry) wy_recur_body<__half>(blockIdx.y, rW, rU, rA, rKdec, rQs, rgs, chunksR, seg_ch, state, nullptr, ybuf, 0, carry, cbase, rnd, last);
+    else wy_prep_body<3>(blockIdx.y - nry, act, nullptr, nullptr, gbuf, bbuf, chunksP, pW, pU, pA, pKdec, pQs, pgs, cst, cw, sr0, P);
+}
+// FERRITE_GDN_CF: conv state update of the single prefill segment [sr0, sr1) (gdn_conv_par_f's d == 0 tail). Run after every
+// prep that reads the old state. grid (SD / 1024) x 256
+extern "C" __global__ void __launch_bounds__(256) gdn_conv_state_cf(const bf16* __restrict__ P, bf16* __restrict__ cst, int sr0, int sr1) { PDL_ENTRY
+    const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (c >= SD) return;
+    const int n = sr1 - sr0;
+    uint2 v[3];
+#pragma unroll
+    for (int jn = 0; jn < 3; jn++) {
+        const int q = n + jn;
+        v[jn] = q < 3 ? *reinterpret_cast<const uint2*>(cst + (size_t)q * SD + c) : *reinterpret_cast<const uint2*>(P + (size_t)(sr0 + q - 3) * SD + c);
+    }
+#pragma unroll
+    for (int jn = 0; jn < 3; jn++) *reinterpret_cast<uint2*>(cst + (size_t)jn * SD + c) = v[jn];
+}
+
 // gdn_pre_b without the q/k FP32 buffers (FERRITE_GDN_FAST & 16: the WY prep normalises q/k itself): grid (ceil(M/4)) x 128
 extern "C" __global__ void __launch_bounds__(128) gdn_pre_gb_f(const float* __restrict__ ba, const bf16* __restrict__ A_log,
         const bf16* __restrict__ dt_bias, float* __restrict__ gbuf, float* __restrict__ bbuf, int M) { PDL_ENTRY
@@ -4565,15 +4881,6 @@ extern "C" __global__ void __launch_bounds__(128) gdn_pre_gb_f(const float* __re
 }
 
 // FERRITE_GDN_FAST & 64: gdn_conv_par_b with 4 channels per thread (8-byte loads/stores), same per-element arithmetic. grid (SD/1024, M) x 256
-__device__ __forceinline__ float conv_tap4(float x0, float x1, float x2, float x3, float w0, float w1, float w2, float w3) {
-    float acc = w0 * x0; acc += w1 * x1; acc += w2 * x2; acc += w3 * x3;
-    return acc / (1.0f + expf(-acc));
-}
-__device__ __forceinline__ void unpk4(uint2 u, float* f) {
-    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-    f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
-}
 extern "C" __global__ void __launch_bounds__(256) gdn_conv_par_f(const bf16* __restrict__ P, bf16* __restrict__ cstate, const bf16* __restrict__ cw,
         bf16* __restrict__ act, const int* __restrict__ seg, int nseg, bf16* __restrict__ curb, int verify) { PDL_ENTRY
     const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
