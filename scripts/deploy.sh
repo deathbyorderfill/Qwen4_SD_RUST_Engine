@@ -2,7 +2,7 @@
 # Launch ferrite-qwen4 with strictly segregated hardware (DGX Spark vs RTX 5090) & MoE format (NVFP4 vs NVFP2/SF4D) presets.
 #
 # DGX Spark GB10 (sm_121a, 121.6 GiB unified, PLE on GPU, 8x264k slots):
-#   ./scripts/deploy.sh                   # default: darkfrost (NVFP4) if present, else base (NVFP4)
+#   ./scripts/deploy.sh                   # default: nvfp2-spark-fast (H32-SF4D64, round-4 switches) if present, else darkfrost, else base
 #   ./scripts/deploy.sh darkfrost         # DGX Spark + Dark-Frost-35B-NVFP4       (strict FERRITE_MOE_MODE=nvfp4)
 #   ./scripts/deploy.sh base              # DGX Spark + Qwen4-35B-A3B-NVFP4        (strict FERRITE_MOE_MODE=nvfp4; alias: nvfp4)
 #   ./scripts/deploy.sh nvfp2-spark       # DGX Spark + Qwen4-35B-A3B-H32-SF4D64   (strict FERRITE_MOE_MODE=nvfp2; alias: nvfp2)
@@ -19,6 +19,10 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN="${FERRITE_BIN:-$ROOT_DIR/target/release/ferrite-qwen4}"
 
 PRESET="${1:-${FERRITE_PRESET:-auto}}"
+# Default on DGX Spark (2026-12-15): H32-SF4D64 + round-4 switches (nvfp2-spark-fast) when that model is present.
+if [[ "$PRESET" == auto && -z "${FERRITE_MODEL:-}" ]] && { [[ -d "$HOME/models/Qwen4-35B-A3B-H32-SF4D64" ]] || [[ -d "/workspace/models/Qwen4-35B-A3B-H32-SF4D64" ]]; }; then
+    PRESET=nvfp2-spark-fast
+fi
 TARGET_HW="DGX Spark (sm_121a)"
 BUILD_ARCH="${FERRITE_ARCH:-sm_121a}"
 
