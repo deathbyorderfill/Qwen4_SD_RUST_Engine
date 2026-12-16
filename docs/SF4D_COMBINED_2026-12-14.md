@@ -156,3 +156,48 @@ Prefill rewrites were tried in branch work `opt-pre2` (not merged). Both are bit
 | **total** | **78.7** | **80.6** | **80.8** |
 
 The remaining gap to the entries above is prefill (9.8 vs 11.0–11.7) and C4. Prefill is DRAM-traffic-bound between stages. The next step there is keeping intermediates on chip across stages, not more per-kernel tuning.
+
+## Round 4 (2026-12-15, commit 84d8e6a)
+
+All bit-identical (`test-rowseq` PASS, `test-prefilldet` 0, `q4-oracle` 618/708 with identical hashes), except where noted.
+
+| Switch | What it does | Effect |
+|---|---|---|
+| `FERRITE_HCF=31`, `FERRITE_HCF_DW=3` | `kernels/hcf.cu`: row-tile HC down + act (1), weight-stationary HC up (2), split mix write-back (4), per-strip GEMM (8), GDN post fused with the MXFP8 pack (16); warp-specialised down | prefill M=2048 331.5 → 314.2 ms, M=4096 659.6 → 623.3 ms; +344 MiB |
+| `FERRITE_WY_RND` (default 6) | Fixes the `FERRITE_WY_WAVE` output drift: FP16 GDN state rounding at every wave boundary | correctness fix |
+| `FERRITE_ATTN_X=1`, `FERRITE_ATTN_L2PF` | `attn_tc_l2_b` decode attention with L2 prefetch | kernel 36.8 → 29.9 µs; no end-to-end change, not in the preset |
+| request `skip_special_tokens` (default true) | `<|im_end|>` is no longer emitted as text with `ignore_eos` | server fix |
+
+## Round 5 (2026-12-15): prefill
+
+A per-op prefill profile showed the gap to the leaders is the engine, not the quant format: switching only the experts from SF4D64 to NVFP4 changes prefill by 3.8 %, and the non-expert work alone was 109 µs/token at 8K. All switches below are bit-identical to round 4 (`q4-oracle` 618/708 with identical hashes, `test-rowseq` PASS, `test-prefilldet` 0) and are in the `nvfp2-spark-fast` preset (the default on DGX Spark).
+
+| Switch | What it does | Effect (ms per 4096-row chunk at 8K, or tok/s) |
+|---|---|---|
+| `FERRITE_PFX=3` (`kernels/pfx.cuh`) | Prefill expert kernels stage weights per half-stripe (64 B per row, 4 lanes), double-buffered and swizzled; X in a 2-stage ring; 2 CTAs/SM. The bottleneck was copy issue, not decode or DRAM | experts 158.7 → 144.8 ms; +3–4 % prefill |
+| `FERRITE_GX3=3` (`kernels/gemmx.cu`) | Prefill MXFP8 GEMMs re-laid out so one pipeline stage is one contiguous block, fetched with `cp.async.bulk` + mbarrier (1.9–2.0 TB/s vs 1.1 TB/s for 16-B `cp.async`). Weights converted once at load, with a warm-up GEMM per matrix | GDN qkv+z 116 → 158 TF, attention qkv 112 → 155 TF, mixer out 89 → ~130 TF; +5 % prefill; +1.35 GiB |
+| `FERRITE_HCG=3` (`kernels/hcg.cu`) | Stream-grouped HC up (all 4 streams per lane, packed bf16 converts, branch-free exact sigmoid reciprocal) and the mixer HC epilogue fused with the fin step | HC 143.7 → 126.0 ms; +3 % prefill |
+| `FERRITE_GDN_CF=8` | The v conv runs inside the WY prep; the conv kernel only covers q/k | GDN 76.6 → 69.7 ms |
+| `FERRITE_PF_TAIL=1` | On prefill chunks with no logits row, the last layer only writes its KV/indexer caches; its attention, mixer out, MoE and the final HC are skipped. Never used for prompt scoring (`/v1/completions` with `echo`/`prompt_logprobs`) or on graphed passes | +2 % at 128K, +5 % at 262K |
+
+Merged bench-pass prefill (`FERRITE_BENCH_PRE`, 2 interleaved runs each): 8K 6,877 → 7,851 tok/s (+14 %), 128K 5,985 → 6,875 tok/s (+15 %). Decode unchanged.
+
+Tried and not kept:
+- **Per-row sparse attention for prefill** (`FERRITE_PA_ROWC`, `FERRITE_PA_KH2`): neutral or slower. The union kernel is limited by loads and synchronisation, not MMA work. On the real benchmark prompt attention is already nearly flat (49 / 110 / 117 ms per chunk at 8K / 128K / 262K).
+- **L2-resident HC row strips:** GB10 writes dirty L2 lines back to DRAM beyond about 8 MiB even when a buffer is reused, so nothing is saved. The remaining HC time is at the DRAM floor of its traffic.
+- **NVFP4 prefill copy of the experts** (`FERRITE_PFX_NV4`, +16.9 GiB): quality slightly better, but only about 1 % faster than `FERRITE_PFX=3`, because the NVFP4 down kernel is slower than SF4D64's.
+- **NVFP4 for interior GDN qkv+z:** `q4-oracle` 613 (below the 618 bar), no speed gain.
+
+Lesson: an early round-5 run scored 75.9 because `FERRITE_PF_TAIL` also skipped the last layer in the prompt-scoring path (fidelity NLL 10.25). The correctness gates do not exercise that path, so the SparkModelBench fidelity lane now runs before every full benchmark.
+
+### SparkModelBench, rounds 4 and 5 (full 7 lanes, scored locally, not submitted)
+
+| Pillar | Round 4 | Round 5 |
+|---|---|---|
+| quality | 20.0 | 20.0 |
+| fidelity | 19.5 | 19.5 |
+| C4 | 15.7 (16.8 s) | 16.7 (15.1 s) |
+| prefill | 10.0 (6,924 → 6,090 tok/s, 8K → 262K) | 10.7 (8,128 → 7,115 tok/s) |
+| decode | 9.7 (260 / 138 / 367 tok/s) | 9.7 (256 / 137 / 367 tok/s) |
+| concurrency | 6.5 (4 / 8 streams: 354 / 459 tok/s) | 6.9 (376 / 492 tok/s) |
+| **total** | **81.4** | **83.6** |

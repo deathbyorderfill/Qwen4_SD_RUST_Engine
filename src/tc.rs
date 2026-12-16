@@ -69,6 +69,8 @@ pub fn requant8(w: u64, n: usize, k: usize, s: &Stream) -> R<(DBuf, DBuf)> {
     Ok(out)
 }
 
+/// = pfx_smem(nw) in kernels/pfx.cuh
+const fn pfx_smem(nw: u32) -> u32 { 8192 + 256 + (if nw == 16 { 3 } else { 2 }) * 64 * 72 * 2 + 2 * (nw * 16) * (64 + 16 + 8) }
 const SFP_GU_SMEM: u32 = 8192 + 2 * (64 * 656 + 2048) + 2 * 160 + 2 * 2 * 8; // = sfp_gu_smem(2) in tcg.cu
 const SFP_DN_SMEM: u32 = 8192 + 3 * (128 * 160 + 1024 + 8 * 1040) + 3 * 160 + 2 * 3 * 8; // = sfp_dn_smem(3, 1)
 pub struct Tc {
@@ -129,6 +131,8 @@ pub struct Tc {
     /// FERRITE_PMOE_P=1: pipelined SF4D64 prefill experts (tc_pmq_*; bit-identical to tc_pmoe_sf4d6) with gate/up fused with
     /// the routed SwiGLU + H_32 (pmq_gu_sw), default off
     pub pmoe_p: bool,
+    /// pf-exp FERRITE_PFX bit mask (default 0 = off): 1 = gate/up (pmq_gu_sw), 2 = down (PMQ down, bf16 slots), 4 = 16-warp CTAs
+    pub pfx: usize,
     warp_moe_dn_maxm: usize,
     csm_mx8_min: usize,
     csm_mx8_max: usize,
@@ -168,7 +172,15 @@ pub struct Gx {
     /// FERRITE_GX_PDL_LATE: dense kernels request their static weight prologue before the PDL wait
     pub pdl_late: bool,
     pub xqh_v: std::cell::Cell<usize>,
+    /// pf-dense FERRITE_GX2: 0 off, else 1 + index into GX2_CFG
+    pub gx2: std::cell::Cell<usize>,
     bufs: std::cell::RefCell<Vec<Option<DBuf>>>,
+    /// pf-dense FERRITE_GX3: 0 off, else 1 + index into GX3_CFG (stage-blocked operands + bulk-copy pipeline)
+    pub gx3: std::cell::Cell<usize>,
+    /// stage-blocked copies of MXFP8 weights, keyed by the original code pointer (built on first prefill use)
+    wblk: std::cell::RefCell<HashMap<u64, u64>>,
+    wblk_mem: std::cell::RefCell<Vec<DBuf>>,
+    tlog: std::cell::RefCell<Vec<(String, (Event, Event, Event))>>,
 }
 pub const GX_MOE: usize = 1;
 pub const GX_MX8: usize = 2;
@@ -197,14 +209,19 @@ impl Gx {
         names.push("gx_dense_xqh_r8_t1_c4".into());
         names.push("gx_dense_xqh_r4_t1_c2".into());
         for v in XQH2_CFG.iter() { names.push(format!("gx_dense_xqh2_r{}_c{}_w{}_s{}", v.0, v.1, v.2, v.3)); }
+        for c in GX2_CFG.iter() { names.push(gx2_name(*c)); }
         names.push("gx_dense_mix_wb_f3".into());
         names.push("gx_dense_mix_wb_f1".into());
         names.push("gx_dense_mix_wb_f3_pf".into());
         names.push("gx_hc_fin_rinv".into());
+        for n in ["gx_blk_w", "gx_pack_mx8_blk", "gx_gpost_pack_blk"] { names.push(n.into()); }
+        for c in GX3_CFG.iter() { names.push(gx3_name(*c)); }
+        names.push("gx_dense_zpost_f3_r4_t2_c8_w2_s2".into());
         for n in names {
             let fx = m.func(&n)?;
             if n.starts_with("gx_moe") { fx.set_max_dyn_smem(96 * 1024)?; }
-            else if n != "gx_pack_mx8" && n != "gx_pack_nv4" && n != "gx_hc_fin_rinv" { fx.set_max_dyn_smem(101376)?; }
+            else if n.starts_with("gx_dense3") { fx.set_max_dyn_smem(101376 - 1024)?; }
+            else if n != "gx_pack_mx8" && n != "gx_pack_nv4" && n != "gx_hc_fin_rinv" && !n.starts_with("gx_blk") && !n.contains("_blk") { fx.set_max_dyn_smem(101376)?; }
             f.insert(n, fx);
         }
         Ok(Gx {
@@ -220,14 +237,128 @@ impl Gx {
             gm_mib: env_usize("FERRITE_GX_GM_MIB", 0),
             pdl_late: env_bool("FERRITE_GX_PDL_LATE", false),
             xqh_v: std::cell::Cell::new(env_usize("FERRITE_HCDN2", 0)),
+            gx2: std::cell::Cell::new(env_usize("FERRITE_GX2", 0)),
             bufs: std::cell::RefCell::new(vec![
                 Some(DBuf::new(32 << 20)?), Some(DBuf::new(2 << 20)?),
                 None, None, Some(DBuf::new(1 << 20)?), None,
                 Some(DBuf::new(16 << 20)?), Some(DBuf::new(2 << 20)?),
+                None, None,
             ]),
+            gx3: std::cell::Cell::new(env_usize("FERRITE_GX3", 0)),
+            wblk: std::cell::RefCell::new(HashMap::new()),
+            wblk_mem: std::cell::RefCell::new(Vec::new()),
+            tlog: std::cell::RefCell::new(Vec::new()),
         })
     }
     pub fn on(&self, bit: usize, m: usize) -> bool { self.mask & bit != 0 && m >= self.min_m }
+    /// pf-dense: the stage-blocked bulk-copy GEMM handles these MXFP8 matrices (K multiple of 128, every N a multiple of the tile)
+    pub fn gx3_ok(&self, mats: &[(u64, u64, f32, usize, u64, usize)], k: usize) -> bool {
+        let v = self.gx3.get();
+        if v == 0 || k % 128 != 0 || mats.is_empty() || mats.len() > 4 { return false; }
+        let tn = gx3_geo(GX3_CFG[(v - 1).min(GX3_CFG.len() - 1)]).0;
+        mats.iter().all(|mm| mm.3 % tn == 0)
+    }
+    /// gx3_ok and every weight already has its blocked copy (built at model load): never allocate in the forward pass
+    pub fn gx3_ready(&self, mats: &[(u64, u64, f32, usize, u64, usize)], k: usize) -> bool {
+        self.gx3_ok(mats, k) && { let c = self.wblk.borrow(); mats.iter().all(|mm| c.contains_key(&mm.0)) }
+    }
+    /// bytes of a stage-blocked operand with `rows` rows (padded to 128) and K columns
+    pub fn blk_bytes(rows: usize, k: usize) -> usize { (rows + 127) / 128 * (k / 64) * 8448 }
+    /// bf16 [m][k] -> stage-blocked MXFP8 operand in scratch buffer `bi`
+    pub fn pack_x3(&self, x: u64, ldx: usize, k: usize, m: usize, bi: usize, s: &Stream) -> R<u64> {
+        let xb = self.buf(bi, Self::blk_bytes(m, k), s)?;
+        let mp = (m + 127) / 128 * 128;
+        let (ldx_, k_, m_) = (ldx as i32, k as i32, m as i32);
+        unsafe { self.f["gx_pack_mx8_blk"].launch((((mp * k / 32 + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![x, ldx_, k_, m_, xb])?; }
+        Ok(xb)
+    }
+    /// GDN post + pack into a stage-blocked mix_out operand (K = 4096) at xb (gx scratch 9)
+    pub fn gpost_pack_x3(&self, gy: u64, z: u64, nw: u64, xb: u64, m: usize, s: &Stream) -> R<()> {
+        let nul = 0u64;
+        unsafe { self.f["gx_gpost_pack_blk"].launch((8, m as u32, 1), (128, 1, 1), 0, s.s, &mut args![gy, z, nw, nul, xb])?; }
+        Ok(())
+    }
+    pub fn clear_wblk(&self) { self.wblk.borrow_mut().clear(); self.wblk_mem.borrow_mut().clear(); }
+    fn blk_w_into(&self, w: u64, ws: u64, n: usize, k: usize, p: u64, s: &Stream) -> R<()> {
+        let (n_, k_) = (n as i32, k as i32);
+        unsafe { self.f["gx_blk_w"].launch((((n * (k / 64) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![w, ws, n_, k_, p])?; }
+        self.wblk.borrow_mut().insert(w, p);
+        Ok(())
+    }
+    fn blk_w(&self, w: u64, ws: u64, n: usize, k: usize, s: &Stream) -> R<u64> {
+        if let Some(&p) = self.wblk.borrow().get(&w) { return Ok(p); }
+        let d = DBuf::new(Self::blk_bytes(n, k))?;
+        let p = d.ptr;
+        self.wblk_mem.borrow_mut().push(d);
+        self.blk_w_into(w, ws, n, k, p, s)?;
+        Ok(p)
+    }
+    /// build the stage-blocked copies of these weights (w, ws, n, k) now, in one allocation (model load)
+    pub fn prebuild_w(&self, ws_: &[(u64, u64, usize, usize)], s: &Stream) -> R<usize> {
+        let todo: Vec<_> = ws_.iter().copied().filter(|t| !self.wblk.borrow().contains_key(&t.0)).collect();
+        let tot: usize = todo.iter().map(|t| Self::blk_bytes(t.2, t.3)).sum();
+        if tot == 0 { return Ok(0); }
+        let d = DBuf::new(tot)?;
+        let mut off = 0u64;
+        for &(w, ws, n, k) in &todo { self.blk_w_into(w, ws, n, k, d.ptr + off, s)?; off += Self::blk_bytes(n, k) as u64; }
+        self.wblk_mem.borrow_mut().push(d);
+        // warm-up: one 128-row GEMM per matrix (zero operand), so the first real prefill pays no first-use costs (~40 ms measured)
+        let xb = self.buf(8, Self::blk_bytes(128, 4096), s)?;
+        cuda::zero_async(xb, Self::blk_bytes(128, 4096), s)?;
+        let nmax = todo.iter().map(|t| t.2).max().unwrap_or(0);
+        let y = DBuf::new(128 * nmax * 2)?;
+        for &(w, ws, n, k) in &todo {
+            if self.gx3_ok(&[(w, ws, 1.0, n, y.ptr, n | BF16_OUT)], k) { self.dense3(&[(w, ws, 1.0, n, y.ptr, n | BF16_OUT)], xb, k, 128, s)?; }
+        }
+        s.sync()?;
+        Ok(tot)
+    }
+    /// dense MXFP8 GEMM on a stage-blocked activation operand xb (rows padded to 128); mats as for `dense` (original weights)
+    pub fn dense3(&self, mats: &[(u64, u64, f32, usize, u64, usize)], xb: u64, k: usize, m: usize, s: &Stream) -> R<()> {
+        let c = GX3_CFG[(self.gx3.get().max(1) - 1).min(GX3_CFG.len() - 1)];
+        let (tn, tm, nt, sm) = gx3_geo(c);
+        let mut bm: Vec<(u64, u64, f32, usize, u64, usize)> = Vec::with_capacity(mats.len());
+        for &(w, ws, ws2, n, y, ldy) in mats { bm.push((self.blk_w(w, ws, n, k, s)?, 0, ws2, n, y, ldy)); }
+        let (a, b0) = Self::gx_args(&bm, tn);
+        let f = &self.f[&gx3_name(c)];
+        let mb = (m + tm - 1) / tm;
+        let (k_, m_, abl) = (k as i32, m as i32, self.abl | ((self.group_m(3, k, tm, mb) as i32) << 8));
+        unsafe { f.launch((mb as u32, b0 as u32, 1), (nt as u32, 1, 1), sm as u32, s.s, &mut args![a, xb, k_, m_, abl])?; }
+        Ok(())
+    }
+    /// pack + dense for an MXFP8 GEMM from bf16 activations: the blocked path when FERRITE_GX3 handles it, else the gx path
+    pub fn dense_from_bf16(&self, mats: &[(u64, u64, f32, usize, u64, usize)], x: u64, ldx: usize, k: usize, m: usize, s: &Stream) -> R<()> {
+        let tmode = env_usize("FERRITE_GX3_TIME", 0);
+        let tm = tmode == 1;
+        let ev = if tmode > 0 { let e = (Event::new()?, Event::new()?, Event::new()?); e.0.record(s)?; Some(e) } else { None };
+        let g3 = self.gx3_ready(mats, k);
+        if g3 {
+            let xb = self.pack_x3(x, ldx, k, m, 8, s)?;
+            if let Some(e) = &ev { e.1.record(s)?; }
+            self.dense3(mats, xb, k, m, s)?;
+        } else {
+            let (xq, xs) = self.pack_mx8(x, ldx, k, m, 0, s)?;
+            if let Some(e) = &ev { e.1.record(s)?; }
+            self.dense(3, mats, xq, xs, k, m, s)?;
+        }
+        if let (Some(e), 2) = (ev.as_ref(), tmode) {
+            // in-flow timing: events kept, read after 400 calls (one sync then)
+            e.2.record(s)?;
+            let mut v = self.tlog.borrow_mut();
+            v.push((format!("g3={g3} n={:?} k={k} m={m}", mats.iter().map(|x| x.3).collect::<Vec<_>>()), ev.unwrap()));
+            if v.len() == 400 {
+                s.sync()?;
+                for (nm, e) in v.iter() { eprintln!("gx3 flow: {nm} pack {:.3} gemm {:.3} ms", e.1.elapsed_ms(&e.0)?, e.2.elapsed_ms(&e.1)?); }
+            }
+            return Ok(());
+        }
+        let _ = tm;
+        if let Some(e) = &ev {
+            e.2.record(s)?; e.2.sync()?;
+            eprintln!("gx3 time: g3={g3} n={:?} k={k} m={m} pack {:.3} gemm {:.3} ms", mats.iter().map(|x| x.3).collect::<Vec<_>>(), e.1.elapsed_ms(&e.0)?, e.2.elapsed_ms(&e.1)?);
+        }
+        Ok(())
+    }
     /// scratch buffer `idx` of at least `bytes` (grown on demand; the stream is drained before a buffer is replaced)
     /// opt-pre3: scratch buffer idx (grown with a stream sync; same pool as dense_mix_wb's ss_ia = idx 4)
     pub fn scratch(&self, idx: usize, bytes: usize, s: &Stream) -> R<u64> { self.buf(idx, bytes, s) }
@@ -265,6 +396,19 @@ impl Gx {
     /// dense GEMM on prepacked operands (fl 3 MXFP8, 1 NVFP4, 0 BF16), no split-K. mats: (w, scales, ws2, n, y, ldy)
     pub fn dense(&self, fl: usize, mats: &[(u64, u64, f32, usize, u64, usize)], xq: u64, xs: u64, k: usize, m: usize, s: &Stream) -> R<()> {
         assert!(mats.len() <= 4);
+        let v2 = self.gx2.get();
+        if fl == 3 && v2 != 0 && k % 128 == 0 {
+            let c = GX2_CFG[(v2 - 1).min(GX2_CFG.len() - 1)];
+            let (tn, tm, nt, sm) = gx2_geo(c);
+            if mats.iter().all(|mm| mm.3 % tn == 0) {
+                let (a, b0) = Self::gx_args(mats, tn);
+                let f = &self.f[&gx2_name(c)];
+                let mb = (m + tm - 1) / tm;
+                let (k_, m_, abl) = (k as i32, m as i32, self.abl | ((self.group_m(fl, k, tm, mb) as i32) << 8));
+                unsafe { f.launch((mb as u32, b0 as u32, 1), (nt as u32, 1, 1), sm as u32, s.s, &mut args![a, xq, xs, k_, m_, abl])?; }
+                return Ok(());
+            }
+        }
         let (nr, nt, ct, wt) = self.d_geo;
         let (tn, tm) = (16 * nr * wt, 8 * ct * nt);
         let (a, b0) = Self::gx_args(mats, tn);
@@ -274,6 +418,19 @@ impl Gx {
         let (k_, m_, abl) = (k as i32, m as i32, self.abl | ((self.group_m(fl, k, tm, mb) as i32) << 8) | if self.pdl_late { 64 } else { 0 });
         unsafe { f.launch((mb as u32, b0 as u32, 1), ((32 * nr * nt) as u32, 1, 1), sm as u32, s.s, &mut args![a, xq, xs, k_, m_, abl])?; }
         Ok(())
+    }
+    /// pf-gdn FERRITE_GDN_ZP: GDN z GEMM (MXFP8, default 128x128 tiles) whose epilogue is hcf_gpost_pack: y [m][4096] bf16,
+    /// norm weights nw [128] -> MXFP8 operand (oq [m][4096], os [m][128]); z itself is never stored. None = geometry unsupported.
+    pub fn dense_zpost(&self, w: u64, ws: u64, ws2: f32, n: usize, xq: u64, xs: u64, k: usize, m: usize, y: u64, nw: u64, oq: u64, os: u64, s: &Stream) -> R<bool> {
+        if self.d_geo != (4, 2, 8, 2) || n % 128 != 0 { return Ok(false); }
+        let (tn, tm) = (128usize, 128usize);
+        let (a, b0) = Self::gx_args(&[(w, ws, ws2, n, 0, 0)], tn);
+        let f = self.f.get("gx_dense_zpost_f3_r4_t2_c8_w2_s2").ok_or("gx: no zpost kernel")?;
+        let sm = (2 * Self::stage_bytes(3, tn, tm)).max(tm * tn * 4);
+        let mb = (m + tm - 1) / tm;
+        let (k_, m_, abl) = (k as i32, m as i32, self.abl | ((self.group_m(3, k, tm, mb) as i32) << 8) | if self.pdl_late { 64 } else { 0 });
+        unsafe { f.launch((mb as u32, b0 as u32, 1), (256, 1, 1), sm as u32, s.s, &mut args![a, xq, xs, k_, m_, abl, y, nw, oq, os])?; }
+        Ok(true)
     }
     /// L2 group height (token tiles) for the dense block order; 0 = kernel default (8)
     fn group_m(&self, fl: usize, k: usize, tm: usize, mb: usize) -> usize {
@@ -436,6 +593,32 @@ fn ct_of(m: usize) -> usize { if m <= 8 { 1 } else if m <= 16 { 2 } else if m <=
 /// shared memory of tc_mxf8_upmix_x4 (UX4_SMEM in tcg.cu)
 pub const UX4_SMEM: u32 = (128 * 272 + 128 * 8 + 256 + 2 * (64 * 272 + 64 * 8) + 64 * 4 * 32 * 2 + 64 * 4 * 4 + 64 * 32 * 2) as u32;
 /// gx_dense_xqh2 configs (warp row groups, token fragments, row fragments, stages)
+/// pf-dense FERRITE_GX2 (default 0 = off): gx_dense2 configs (NWR, NWC, CT, WT, KB, stages, CTAs/SM, ldmatrix); value = 1 + index.
+/// Used for every prefill MXFP8 GEMM that goes through Gx::dense (GDN qkv+z, attention q/k/v, mixer out, shared expert). Bit-identical.
+pub const GX2_CFG: [(usize, usize, usize, usize, usize, usize, usize, usize); 10] = [
+    (4, 2, 8, 2, 128, 2, 1, 0), (4, 2, 8, 2, 128, 2, 1, 1), (4, 2, 8, 2, 64, 2, 2, 0), (4, 2, 8, 2, 64, 2, 2, 1), (4, 2, 8, 2, 64, 3, 1, 1),
+    (4, 2, 8, 2, 64, 4, 1, 1), (8, 2, 8, 2, 64, 3, 1, 0), (8, 2, 8, 2, 64, 3, 1, 1), (4, 4, 8, 2, 64, 3, 1, 1), (8, 1, 8, 2, 64, 3, 1, 1)];
+fn gx2_name(c: (usize, usize, usize, usize, usize, usize, usize, usize)) -> String {
+    format!("gx_dense2_r{}_t{}_c{}_w{}_k{}_s{}_b{}_l{}", c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7)
+}
+/// (tile rows, tile tokens, threads, dynamic smem bytes)
+fn gx2_geo(c: (usize, usize, usize, usize, usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+    let (nr, nc, ct, wt, kb, st) = (c.0, c.1, c.2, c.3, c.4, c.5);
+    let (tn, tm) = (16 * nr * wt, 8 * ct * nc);
+    let ring = st * ((tn + tm) * (kb + 16) + (tn + tm) * 4);
+    (tn, tm, 32 * nr * nc, ring.max(tn * 8 * ct * 4))
+}
+/// pf-dense FERRITE_GX3 configs (NWR, NWC, CT, WT, stages, CTAs/SM); value = 1 + index. Tile rows 16*NWR*WT, tokens 128.
+/// configs 11..13: the same with slot release by an "empty" mbarrier per stage (name suffix _e; minb + 100 marks them)
+pub const GX3_CFG: [(usize, usize, usize, usize, usize, usize); 13] = [(4, 2, 8, 2, 4, 1), (4, 2, 8, 2, 5, 1), (4, 2, 8, 2, 2, 2), (8, 2, 8, 2, 3, 1), (4, 2, 8, 2, 3, 1), (8, 2, 8, 2, 2, 1),
+    (2, 2, 8, 4, 2, 2), (4, 2, 8, 4, 3, 1), (4, 2, 8, 4, 2, 1), (2, 2, 8, 4, 3, 2), (4, 2, 8, 2, 2, 102), (4, 2, 8, 2, 4, 101), (2, 2, 8, 4, 2, 102)];
+fn gx3_name(c: (usize, usize, usize, usize, usize, usize)) -> String { format!("gx_dense3_r{}_t{}_c{}_w{}_s{}_b{}{}", c.0, c.1, c.2, c.3, c.4, c.5 % 100, if c.5 >= 100 { "_e" } else { "" }) }
+/// (tile rows, tile tokens, threads, dynamic smem)
+fn gx3_geo(c: (usize, usize, usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+    let (tn, tm) = (16 * c.0 * c.3, 8 * c.2 * c.1);
+    let ring = c.4 * (tn / 128 + 1) * 8448;
+    (tn, tm, 32 * c.0 * c.1, ring.max(tn * 8 * c.2 * 4))
+}
 pub const XQH2_CFG: [(usize, usize, usize, usize); 9] = [(8, 4, 1, 2), (8, 4, 1, 3), (4, 2, 1, 2), (4, 2, 1, 3), (8, 8, 1, 2), (4, 8, 2, 2), (16, 4, 1, 2), (8, 8, 2, 2), (4, 4, 2, 2)];
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
@@ -569,6 +752,12 @@ impl Tc {
             f[&format!("tc_sff2_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
             f[&format!("tc_sff3_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
         }
+        // pf-exp FERRITE_PFX (kernels/pfx.cuh): exact SF4D64 prefill experts with half-stripe weight staging
+        for nw in [8u32, 16] {
+            for k in ["pfx_gu_sw_w", "pfx_dn_w"] {
+                let n = format!("{k}{nw}"); let fx = m.func(&n)?; fx.set_max_dyn_smem(pfx_smem(nw) as i32)?; f.insert(n, fx);
+            }
+        }
         let sff_done = { let d = DBuf::new(4096)?; d.zero()?; d };
         let tc = Tc {
             _m: m, f, group, group_c, group2,
@@ -604,6 +793,7 @@ impl Tc {
             sfp_mask: env_usize("FERRITE_SFP_MASK", 3),
             upmix4: std::cell::Cell::new(env_usize("FERRITE_UPMIX4", 0)),
             pmoe_p: env_bool("FERRITE_PMOE_P", false),
+            pfx: env_usize("FERRITE_PFX", 0),
             sfp_grid: {
                 let d = Device::open(0)?;
                 env_usize("FERRITE_SFP_GRID", d.attr(crate::cuda::attr::SM_COUNT).max(1) as usize) as u32
@@ -692,8 +882,7 @@ impl Tc {
         if use_mx8 && tiled && ks == 1 && k % 128 == 0 && n <= 256 {
             if self.gx.on(GX_XQ, m) { return self.gx.dense_xq(&[(w, ws, ws2, n, y, ldy)], x, ldx, k, m, s); }
         } else if use_mx8 && tiled && ks == 1 && k % 128 == 0 && self.gx.on(GX_MX8, m) {
-            let (xq, xs) = self.gx.pack_mx8(x, ldx, k, m, 0, s)?;
-            return self.gx.dense(3, &[(w, ws, ws2, n, y, ldy)], xq, xs, k, m, s);
+            return self.gx.dense_from_bf16(&[(w, ws, ws2, n, y, ldy)], x, ldx, k, m, s);
         }
         if fmt == FP4 && tiled && k % 256 == 0 && self.gx.on(GX_A4, m) && (ks == 1 || ((n + 127) / 128) * ((m + 127) / 128) >= 48) {
             let (xq, xs) = self.gx.pack_nv4(x, ldx, k, m, 6, s)?;
@@ -814,8 +1003,7 @@ impl Tc {
         let tiled = m >= self.tiled_min && mats.iter().all(|mm| mm.3 >= self.tiled_nmin);
         let use_mx8 = fmt == MX8 && m >= self.mx8_mma_min;
         if use_mx8 && tiled && k % 128 == 0 && mats.len() <= 4 && self.gx.on(GX_MX8, m) && mats.iter().all(|mm| self.plan_m(fmt, mm.3, k, m, cap_m, true).1 == 1) {
-            let (xq, xs) = self.gx.pack_mx8(x, ldx, k, m, 0, s)?;
-            return self.gx.dense(3, mats, xq, xs, k, m, s);
+            return self.gx.dense_from_bf16(mats, x, ldx, k, m, s);
         }
         let gx_blocks_fp4: usize = mats.iter().map(|mm| (mm.3 + 127) / 128).sum::<usize>() * ((m + 127) / 128);
         if fmt == FP4 && tiled && k % 256 == 0 && mats.len() <= 4 && self.gx.on(GX_A4, m) && (gx_blocks_fp4 >= 48 || mats.iter().all(|mm| self.plan_m(fmt, mm.3, k, m, cap_m, true).1 == 1)) {
@@ -1172,6 +1360,11 @@ impl Tc {
     /// tc_pmoe_sf4d6_g1 + moe_swiglu_h32_b). The shared expert's SwiGLU still has to run (shared_swiglu).
     pub fn pmq_gu_sw(&self, ep: u64, ent: u64, nexp: u64, prs: u64, x: u64, eact: u64, m: usize, s: &Stream) -> R<()> {
         let ny = if self.balanced(m) { (256 + m * 8 / self.chunk_m(m)) as u32 } else { (m * 8).min(256) as u32 };
+        if self.pfx & 1 != 0 {
+            let nw: u32 = if self.pfx & 4 != 0 { 16 } else { 8 };
+            unsafe { self.f[&format!("pfx_gu_sw_w{nw}")].launch((512 / (nw * 8), ny, 1), (nw * 32, 1, 1), pfx_smem(nw), s.s, &mut args![ep, ent, nexp, prs, x, eact])?; }
+            return Ok(());
+        }
         let z = 0i32;
         unsafe { self.f["tc_pmq_sf4d6_g1_sw"].launch((8, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, eact, z])?; }
         Ok(())
@@ -1276,6 +1469,11 @@ impl Tc {
         }
         // PMQ down (M >= 256): 4 row blocks of 128 per CTA (grid x = 4), bit-identical to tc_pmoe_sf4d6_g0; below 256 rows the
         // entries hold ~2 tokens and the old kernel's 16-way row split is as fast (measured M = 64: 7.6 vs 7.7-8.3 ms / 40 layers)
+        if self.pmoe_p && fmt == SF4D64 && m >= 256 && bfo != 0 && self.pfx & 2 != 0 {
+            let nw: u32 = if self.pfx & 4 != 0 { 16 } else { 8 };
+            unsafe { self.f[&format!("pfx_dn_w{nw}")].launch((4, ny, 1), (nw * 32, 1, 1), pfx_smem(nw), s.s, &mut args![ep, ent, nexp, prs, x, y])?; }
+            return Ok(());
+        }
         let (f, nb) = if self.pmoe_p && fmt == SF4D64 && m >= 256 { (&self.f["tc_pmq_dn_r4"], 4u32) } else { (&self.f[&format!("tc_pmoe_sf4d{b}_g0{}", self.pmoe_suf())], 16u32) };
         unsafe { f.launch((nb, ny, 1), (256, 1, 1), 0, s.s, &mut args![ep, ent, nexp, prs, x, y, bfo])?; }
         Ok(())
@@ -1422,6 +1620,21 @@ fn time<F: FnMut(usize) -> R<()>>(s: &Stream, iters: usize, mut f: F) -> R<f64> 
     for i in 0..iters { f(i)?; }
     e1.record(s)?; e1.sync()?;
     Ok(e1.elapsed_ms(&e0)? as f64 * 1e3 / iters as f64)
+}
+
+/// per-iteration timing with the L2 flushed (a 64 MiB memset) before every call: cold weights, as in a real prefill
+fn time_cold<F: FnMut(usize) -> R<()>>(s: &Stream, iters: usize, flush: &DBuf, mut f: F) -> R<f64> {
+    for i in 0..2 { f(i)?; }
+    let (e0, e1) = (Event::new()?, Event::new()?);
+    let mut tot = 0.0f64;
+    for i in 0..iters {
+        cuda::zero_async(flush.ptr, flush.bytes, s)?;
+        e0.record(s)?;
+        f(i)?;
+        e1.record(s)?; e1.sync()?;
+        tot += e1.elapsed_ms(&e0)? as f64;
+    }
+    Ok(tot * 1e3 / iters as f64)
 }
 
 #[repr(C)] #[derive(Clone, Copy)]
@@ -1636,6 +1849,103 @@ pub fn gemm_bench() -> R<()> {
             println!("upmix M={m} ncta {v:<4} {:8.3} ms {:6.1} TFLOPS {}", us / 1e3, flops / us * 1e-6, if hh == h0 { "bit-identical" } else { "DIFFERENT" });
         }
         tc.upmix4.set(0);
+        return Ok(());
+    }
+    if std::env::var("FERRITE_GB_BULK").is_ok() {
+        // pf-dense probe: streaming bandwidth with 1D bulk copies (one issuing thread per CTA, S-slot ring)
+        let mo = Module::load(cuda::cubin("gemmx"))?;
+        let f = mo.func("gx_bulk_probe")?;
+        f.set_max_dyn_smem(98304)?;
+        let big = DBuf::new(512 << 20)?;
+        cuda::zero_async(big.ptr, 512 << 20, &s)?;
+        let o = DBuf::new(4)?;
+        for span_mb in [16usize, 512] {
+            for (chunk, st) in [(4096usize, 4usize), (8192, 4), (16384, 2), (16384, 4), (32768, 2), (32768, 3), (16384, 6)] {
+                for ctas in [48u32, 96, 144] {
+                    let smem = chunk * st;
+                    if smem * (ctas as usize / 48) > 98304 { continue; }
+                    let total = 1usize << 30;
+                    let nit = (total / chunk / ctas as usize) as i32;
+                    let (p, span, ch, stt, op) = (big.ptr, (span_mb << 20) as u64, chunk as i32, st as i32, o.ptr);
+                    let us = time(&s, 3, |_| { unsafe { f.launch((ctas, 1, 1), (32, 1, 1), smem as u32, s.s, &mut args![p, span, ch, nit, stt, op])?; } Ok(()) })?;
+                    println!("bulk span {span_mb:3} MiB chunk {chunk:6} stages {st} ctas {ctas:3}: {:7.1} GB/s", (nit as usize * chunk * ctas as usize) as f64 / us / 1e3);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let Ok(vs) = std::env::var("FERRITE_GB_GX2") {
+        // pf-dense: prefill MXFP8 GEMMs (prepacked) through gx_dense (v0) and the gx_dense2 variants listed, bit compare vs v0
+        // entries: N = gx_dense2 config N, gN = gx_dense3 (blocked, bulk copies) config N
+        let vars: Vec<(bool, usize)> = std::iter::once((false, 0)).chain(vs.split(',').filter_map(|v| if let Some(g) = v.strip_prefix('g') { g.parse().ok().map(|x| (true, x)) } else { v.parse().ok().map(|x| (false, x)) })).collect();
+        let gcases: Vec<(&str, usize, Vec<(usize, bool)>, usize)> = vec![
+            ("gdn qkv+z mx8 8192+4096 x2048", m, vec![(8192, true), (4096, true)], 2048),
+            ("attn q/k/v mx8 8192+512+512 x2048", m, vec![(8192, true), (512, false), (512, false)], 2048),
+            ("mix out mx8 2048x4096 (1024-row strip)", m.min(1024), vec![(2048, true)], 4096),
+            ("mix out mx8 2048x4096 (full M)", m, vec![(2048, true)], 4096),
+            ("shared g+u mx8 2x512x2048", m, vec![(512, false), (512, false)], 2048),
+            ("shared down mx8 2048x512", m, vec![(2048, true)], 512),
+        ];
+        let flush = DBuf::new(64 << 20)?;
+        for (name, mc, ns, k) in &gcases {
+            if !only.is_empty() && !name.contains(only.as_str()) { continue; }
+            let (mc, k) = (*mc, *k);
+            let x = DBuf::from_slice(&rand_bf16(mc * k, 1234 + k as u64, k))?;
+            let mut keep = vec![];
+            let mut mats = vec![];
+            let mut ys: Vec<DBuf> = vec![];
+            let mut flops = 0.0f64;
+            for (i, &(n, bfo)) in ns.iter().enumerate() {
+                let wb = DBuf::from_slice(&rand_bf16(n * k, 77 + (i * 13 + n) as u64, 0))?;
+                let (c, sc) = requant8(wb.ptr, n, k, &s)?;
+                mats.push((c.ptr, sc.ptr, 1.0f32, n, 0u64, if bfo { n | BF16_OUT } else { n }));
+                keep.push(c); keep.push(sc); keep.push(wb);
+                let y = DBuf::new(mc * n * 4)?;
+                ys.push(y);
+                flops += 2.0 * (n * k * mc) as f64;
+            }
+            for (t, y) in mats.iter_mut().zip(&ys) { t.4 = y.ptr; }
+            let (xq, xs) = tc.gx.pack_mx8(x.ptr, k, k, mc, 0, &s)?;
+            let mut h0 = 0u64;
+            let mut line = format!("{name:<40} M={mc}");
+            tc.gx.clear_wblk();
+            let xb = tc.gx.pack_x3(x.ptr, k, k, mc, 8, &s)?;
+            for &(g3, v) in &vars {
+                tc.gx.gx2.set(if g3 { 0 } else { v });
+                tc.gx.gx3.set(if g3 { v } else { 0 });
+                for y in &ys { cuda::zero_async(y.ptr, y.bytes, &s)?; }
+                if g3 { tc.gx.dense3(&mats, xb, k, mc, &s)? } else { tc.gx.dense(3, &mats, xq, xs, k, mc, &s)? }
+                s.sync()?;
+                let mut h = 0u64;
+                for (t, y) in mats.iter().zip(&ys) { let b: Vec<u8> = y.download(mc * (t.3) * if t.5 & BF16_OUT != 0 { 2 } else { 4 })?; h ^= fnv(&b).rotate_left(h as u32 & 31); }
+                if v == 0 && !g3 { h0 = h; }
+                let us = time(&s, iters, |_| -> R<()> { if g3 { tc.gx.dense3(&mats, xb, k, mc, &s) } else { tc.gx.dense(3, &mats, xq, xs, k, mc, &s) } })?;
+                line += &format!(" | {}{v} {:.3} ms {:.0} TF{}", if g3 { "g" } else { "v" }, us / 1e3, flops / us * 1e-6, if h == h0 { "" } else { " DIFF" });
+                if std::env::var("FERRITE_GB_COLD").is_ok() {
+                    let tc_ = tc.gx.pack_x3(x.ptr, k, k, mc, 8, &s).map(|_| ());
+                    tc_?;
+                    let tcold = time_cold(&s, iters, &flush, |_| -> R<()> {
+                        if g3 { let xb2 = tc.gx.pack_x3(x.ptr, k, k, mc, 8, &s)?; tc.gx.dense3(&mats, xb2, k, mc, &s) }
+                        else { let (q, sc) = tc.gx.pack_mx8(x.ptr, k, k, mc, 0, &s)?; tc.gx.dense(3, &mats, q, sc, k, mc, &s) }
+                    })?;
+                    line += &format!(" [cold+pack {:.3}]", tcold / 1e3);
+                }
+                if std::env::var("FERRITE_GB_PARTS").is_ok() {
+                    line += " (";
+                    for (abl, nm) in [(2, "noepi"), (3, "stream"), (18, "mma")] {
+                        if g3 && abl == 18 { continue; }
+                        tc.gx.abl = abl;
+                        let tg = time(&s, iters, |_| -> R<()> { if g3 { tc.gx.dense3(&mats, xb, k, mc, &s) } else { tc.gx.dense(3, &mats, xq, xs, k, mc, &s) } })?;
+                        line += &format!("{nm} {:.3} ", tg / 1e3);
+                    }
+                    tc.gx.abl = 0;
+                    line += ")";
+                }
+            }
+            println!("{line}");
+        }
+        tc.gx.gx2.set(0);
+        tc.gx.gx3.set(0);
         return Ok(());
     }
     if std::env::var("FERRITE_GB_HCDN").is_ok() {

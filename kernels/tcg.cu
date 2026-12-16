@@ -5686,3 +5686,4 @@ extern "C" __global__ void __launch_bounds__(256, 1) tc_mxf8_upmix_x4(
     }
     cp_wait<0>();
 }
+#include "pfx.cuh"
