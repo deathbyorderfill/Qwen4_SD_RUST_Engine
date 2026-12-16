@@ -342,8 +342,11 @@ __device__ __forceinline__ void gx_swizzle(int& mb, int& nb, int gm_rt = 0) {
 // X the same layout with M rows. Y: f32 [M][ldy] or bf16 [M][-ldy]. grid (ceil(M/TM), sum of N tiles) x 32*NWARP.
 struct GxMat { const uint8_t* w; const uint8_t* s; float* y; float ws2; int n, ldy, b0; };
 struct GxArgs { GxMat m[4]; int nmat, pad; };
-template <int FL, int NWR, int NWC, int CT, int WT, int S>
-__device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xs, int K, int M, int abl, uint8_t* sm) {
+// pf-gdn FERRITE_GDN_ZP: epilogue of the GDN z GEMM = hcf_gpost_pack (gated RMS norm of y with silu(z), MXFP8 pack) on the tile
+struct GxZp { const bf16* y; const bf16* nw; uint8_t* xq; uint8_t* xs; };
+__device__ __forceinline__ float gx_zbfr(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+template <int FL, int NWR, int NWC, int CT, int WT, int S, int EP = 0>
+__device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xs, int K, int M, int abl, uint8_t* sm, GxZp zp = GxZp{}) {
     using G = GxGeo<FL, NWR, NWC, CT, WT>;
     constexpr int TN = G::TN, TM = G::TM, NT = G::NT;
     constexpr int KE = FL == 3 ? 128 : (FL == 1 ? 256 : 64);          // K elements per stage
@@ -359,6 +362,13 @@ __device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __
     const size_t srow = FL == 3 ? (size_t)(K >> 5) : (size_t)(K >> 4);
     const int nit = K / KE;
     const int ntile = min(CT * NWC, (M - m0 + 7) / 8);
+    if constexpr (EP == 1) {
+        // the epilogue's y tile (TM rows x 256 B) is independent of the GEMM: pull it into L2 now
+        for (int i = tid; i < TM * 2; i += NT) {
+            const int r = m0 + (i >> 1);
+            if (r < M && (abl & GX_ABL_PDL_LATE) == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(zp.y + (size_t)r * 4096 + (nb0 >> 7) * 128 + (i & 1) * 64));
+        }
+    }
     float acc[WT * CT][4];
 #pragma unroll
     for (int c = 0; c < WT * CT; c++) { acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.f; }
@@ -436,6 +446,47 @@ __device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __
     float* sY = reinterpret_cast<float*>(sm);
     gx_acc_to_smem<NWR, NWC, CT, WT>(sY, acc, mm.ws2);
     __syncthreads();
+    if constexpr (EP == 1) {
+        // TN == 128 == one value head (hv = nb0 / 128); one warp per token row, lane l = columns 4l..4l+3: the lane layout,
+        // reduction tree and arithmetic of hcf_gpost_pack; z = the bf16 value the plain epilogue would have stored
+        static_assert(TN == 128, "zpost needs 128-column tiles");
+        const int warp = tid >> 5, lane = tid & 31, hv = nb0 >> 7;
+        for (int lm = warp; lm < TM; lm += NT / 32) {
+            const int r = m0 + lm;
+            if (r >= M) break;
+            const size_t off = (size_t)r * 4096 + hv * 128 + lane * 4;
+            const uint2 yr = *reinterpret_cast<const uint2*>(zp.y + off);
+            const float2 y0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.x));
+            const float2 y1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.y));
+            const float4 zf = *reinterpret_cast<const float4*>(sY + lm * TN + lane * 4);
+            const float2 z0 = make_float2(gx_zbfr(zf.x), gx_zbfr(zf.y));
+            const float2 z1 = make_float2(gx_zbfr(zf.z), gx_zbfr(zf.w));
+            float yss = y0.x * y0.x + y0.y * y0.y + y1.x * y1.x + y1.y * y1.y;
+            for (int o = 16; o > 0; o >>= 1) yss += __shfl_xor_sync(0xffffffffu, yss, o);
+            const float rinv = rsqrtf(yss / 128.0f + 1e-6f);
+            const uint2 nwr = *reinterpret_cast<const uint2*>(zp.nw + lane * 4);
+            const float2 nw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwr.x));
+            const float2 nw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwr.y));
+            const __nv_bfloat162 o01 = __floats2bfloat162_rn(
+                gx_zbfr(gx_zbfr(y0.x * rinv) * nw0.x) / (1.0f + __expf(-z0.x)),
+                gx_zbfr(gx_zbfr(y0.y * rinv) * nw0.y) / (1.0f + __expf(-z0.y)));
+            const __nv_bfloat162 o23 = __floats2bfloat162_rn(
+                gx_zbfr(gx_zbfr(y1.x * rinv) * nw1.x) / (1.0f + __expf(-z1.x)),
+                gx_zbfr(gx_zbfr(y1.y * rinv) * nw1.y) / (1.0f + __expf(-z1.y)));
+            uint2 ov; ov.x = *reinterpret_cast<const uint32_t*>(&o01); ov.y = *reinterpret_cast<const uint32_t*>(&o23);
+            float v[4];
+            gx_bf2f(ov.x, v[0], v[1]); gx_bf2f(ov.y, v[2], v[3]);
+            float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+            am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+            float inv;
+            const uint32_t sc = gx_ue8m0_from_amax(am, inv);
+            *reinterpret_cast<uint32_t*>(zp.xq + off) = gx_cvt_f32x4_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+            if ((lane & 7) == 0) zp.xs[off >> 5] = (uint8_t)sc;
+        }
+        return;
+    }
     const int ldy = mm.ldy;
     const bool full = nb0 + TN <= N;
     if (ldy < 0) {
@@ -478,6 +529,13 @@ __device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __
 // (warp row groups, warp token groups, token fragments/warp, row fragments/warp):
 // 8x2x8x1 = 128 rows x 128 tokens / 512 threads; 4x2x8x2 = 128x128 / 256 (default); 8x1x8x1 = 128x64 / 256; 8x1x8x2 = 256x64 / 256
 GXD(3, 8, 2, 8, 1, 2) GXD(3, 4, 2, 8, 2, 2) GXD(3, 8, 1, 8, 1, 2) GXD(3, 8, 1, 8, 2, 2)
+// pf-gdn FERRITE_GDN_ZP: the default MXFP8 tile config with the gated-norm + MXFP8-pack epilogue (one matrix: GDN z)
+extern "C" __global__ void __launch_bounds__(256) gx_dense_zpost_f3_r4_t2_c8_w2_s2(const GxArgs a, const uint8_t* Xq, const uint8_t* Xs, int K, int M, int abl,
+        const bf16* ybuf, const bf16* normw, uint8_t* xq, uint8_t* xs) {
+    PDL_LAUNCH; if (!(abl & GX_ABL_PDL_LATE)) PDL_WAIT;
+    extern __shared__ __align__(16) uint8_t gsm[];
+    gx_dense_impl<3, 4, 2, 8, 2, 2, 1>(a, Xq, Xs, K, M, abl, gsm, GxZp{ybuf, normw, xq, xs});
+}
 GXD(1, 8, 2, 8, 1, 2) GXD(1, 4, 2, 8, 2, 2)
 
 // ---- MXFP8 dense with the activation quantised inside the CTA (for N <= one tile: X is read exactly once, so packing
@@ -617,6 +675,184 @@ __device__ __forceinline__ void gx_dense_xq_impl(const GxArgs& a, const bf16* __
         const GxArgs a, const bf16* X, int ldx, int K, int M, int abl) { PDL_ENTRY extern __shared__ __align__(16) uint8_t gsm[]; \
         gx_dense_xq_impl<NWR, NWC, CT, S, PD>(a, X, ldx, K, M, abl, gsm); }
 GXQ(16, 1, 8, 2, 0) GXQ(16, 1, 8, 2, 2) GXQ(16, 1, 8, 2, 4) GXQ(16, 1, 8, 2, 8)
+
+// ---------------------------------------------------------------------------------------------------------------
+// gx_dense2 (pf-dense, 2026-12-15): MXFP8 dense on prepacked operands with a configurable pipeline.
+//   KB code bytes per stage (64 or 128) in rows of KB + 16 bytes (conflict-free for both lds and ldmatrix),
+//   S-stage cp.async ring, ue8m0 scales in their own S-slot ring (4 bytes = 128 K elements per row and slot),
+//   LDM: fragments loaded with ldmatrix.x4 (same register contents as the 32-bit loads), MINB CTAs per SM,
+//   epilogue staged one warp token group at a time (the f32 tile need not fit next to the ring).
+// Every output element sees the same mma instruction sequence in the same k order with the same operand and scale
+// registers as gx_dense_f3: results are bit-identical.
+// ---------------------------------------------------------------------------------------------------------------
+template <int NWR, int NWC, int CT, int WT, int KB> struct Gx2Geo {
+    static constexpr int TN = 16 * NWR * WT, TM = 8 * CT * NWC, NT = 32 * NWR * NWC;
+    static constexpr int RS = KB + 16, XOFF = TN * RS, STB = (TN + TM) * RS;
+    static constexpr int SCB = (TN + TM) * 4, PS = 128 / KB;
+};
+__device__ __forceinline__ void gx_ldm4(uint32_t* r, const void* p) {
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+// one stage: KB/32 steps; `half` = which half of the 4-byte scale word this stage uses (KB = 64)
+template <int NWR, int NWC, int CT, int WT, int KB, bool FULL, bool LDM, int HALF>
+__device__ __forceinline__ void gx2_stage(const uint8_t* Wr, const uint8_t* Xr, const uint8_t* Ssm, const uint8_t* Xsb, float (*acc)[4], int ntile) {
+    using G = Gx2Geo<NWR, NWC, CT, WT, KB>;
+    constexpr int RS = G::RS, NSTEP = KB / 32;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int wr = warp % NWR, wc = warp / NWR;
+    const int r0 = wr * 16 * WT + g;
+    const uint8_t* wa = Wr + r0 * RS + 4 * t;
+    const uint8_t* xr = Xr + (wc * 8 * CT + g) * RS + 4 * t;
+    const uint8_t* Xs = Xsb + wc * 8 * CT * 4;
+    // ldmatrix lane addresses: A rows (lane & 7) + 8 * ((lane >> 3) & 1), byte 16 * (lane >> 4);
+    // B tokens (lane & 7) of tile c + (lane >> 4), byte 16 * ((lane >> 3) & 1)
+    const uint8_t* wl = Wr + (wr * 16 * WT + (lane & 7) + 8 * ((lane >> 3) & 1)) * RS + 16 * (lane >> 4);
+    const uint8_t* xl = Xr + (wc * 8 * CT + 8 * (lane >> 4) + (lane & 7)) * RS + 16 * ((lane >> 3) & 1);
+    uint32_t sfa[WT], sfb[CT];
+#pragma unroll
+    for (int w = 0; w < WT; w++) { sfa[w] = 0u; if (t < 2) sfa[w] = gx_lds(Ssm + (r0 + 16 * w + 8 * t) * 4); }
+#pragma unroll
+    for (int c = 0; c < CT; c++) { sfb[c] = 0u; if (t == 0 && (FULL || c < ntile)) sfb[c] = gx_lds(Xs + (c * 8 + g) * 4); }
+#pragma unroll
+    for (int q = 0; q < NSTEP; q++) {
+        uint32_t af[WT][4];
+#pragma unroll
+        for (int w = 0; w < WT; w++) {
+            if (LDM) gx_ldm4(af[w], wl + 16 * w * RS + q * 32);
+            else {
+                const uint8_t* pa = wa + 16 * w * RS + q * 32;
+                af[w][0] = gx_lds(pa); af[w][1] = gx_lds(pa + 8 * RS); af[w][2] = gx_lds(pa + 16); af[w][3] = gx_lds(pa + 8 * RS + 16);
+            }
+        }
+        const int sel = HALF * NSTEP + q;     // byte of the scale word = k step within the 128-element group
+#pragma unroll
+        for (int c = 0; c < CT; c += 2) {
+            if (!FULL && c >= ntile) break;
+            uint32_t bb[4];
+            if (LDM) gx_ldm4(bb, xl + c * 8 * RS + q * 32);
+            else {
+                bb[0] = gx_lds(xr + c * 8 * RS + q * 32); bb[1] = gx_lds(xr + c * 8 * RS + q * 32 + 16);
+                bb[2] = gx_lds(xr + (c + 1) * 8 * RS + q * 32); bb[3] = gx_lds(xr + (c + 1) * 8 * RS + q * 32 + 16);
+            }
+#pragma unroll
+            for (int cc = 0; cc < 2; cc++) {
+                if (!FULL && c + cc >= ntile) break;
+                const uint32_t b0 = bb[2 * cc], b1 = bb[2 * cc + 1];
+#pragma unroll
+                for (int w = 0; w < WT; w++) {
+                    float* ac = acc[w * CT + c + cc];
+                    if (sel == 0) gx_mma<3, 0>(ac, af[w][0], af[w][1], af[w][2], af[w][3], b0, b1, sfa[w], sfb[c + cc]);
+                    else if (sel == 1) gx_mma<3, 1>(ac, af[w][0], af[w][1], af[w][2], af[w][3], b0, b1, sfa[w], sfb[c + cc]);
+                    else if (sel == 2) gx_mma<3, 2>(ac, af[w][0], af[w][1], af[w][2], af[w][3], b0, b1, sfa[w], sfb[c + cc]);
+                    else gx_mma<3, 3>(ac, af[w][0], af[w][1], af[w][2], af[w][3], b0, b1, sfa[w], sfb[c + cc]);
+                }
+            }
+        }
+    }
+}
+template <int NWR, int NWC, int CT, int WT, int KB, int S, bool LDM>
+__device__ __forceinline__ void gx_dense2_impl(const GxArgs& a, const uint8_t* __restrict__ Xq, const uint8_t* __restrict__ Xs, int K, int M, int abl, uint8_t* sm) {
+    using G = Gx2Geo<NWR, NWC, CT, WT, KB>;
+    constexpr int TN = G::TN, TM = G::TM, NT = G::NT, RS = G::RS, PS = G::PS;
+    int mi = 0, bxm, byn;
+    gx_swizzle(bxm, byn, (abl >> 8) & 0xff);
+    while (mi + 1 < a.nmat && byn >= a.m[mi + 1].b0) mi++;
+    const GxMat& mm = a.m[mi];
+    const uint8_t* __restrict__ W = mm.w; const uint8_t* __restrict__ Ws = mm.s;
+    const int N = mm.n;
+    const int tid = threadIdx.x;
+    const int nb0 = (byn - mm.b0) * TN, m0 = bxm * TM;
+    const size_t rowb = (size_t)K, srow = (size_t)(K >> 5);
+    const int nit = K / KB;
+    const int ntile = min(CT * NWC, (M - m0 + 7) / 8);
+    uint8_t* scb = sm + S * G::STB;
+    float acc[WT * CT][4];
+#pragma unroll
+    for (int c = 0; c < WT * CT; c++) { acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.f; }
+    auto stage = [&](int it) {
+        uint8_t* base = sm + (it % S) * G::STB;
+        const size_t kb = (size_t)it * KB;
+        constexpr int CH = KB / 16;
+        constexpr int WJ = (TN * CH + NT - 1) / NT, XJ = (TM * CH + NT - 1) / NT;
+#pragma unroll
+        for (int j = 0; j < WJ; j++) {
+            const int i = tid + j * NT;
+            if (i < TN * CH) {
+                const int r = i / CH, ch = i % CH, gr = min(nb0 + r, N - 1);
+                gx_cp16(base + r * RS + ch * 16, W + (size_t)gr * rowb + kb + ch * 16, true);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < XJ; j++) {
+            const int i = tid + j * NT;
+            if (i < TM * CH) {
+                const int tok = i / CH, ch = i % CH, m = m0 + tok;
+                gx_cp16(base + G::XOFF + tok * RS + ch * 16, Xq + (size_t)(m < M ? m : 0) * rowb + kb + ch * 16, m < M);
+            }
+        }
+        if (it % PS == 0) {
+            uint8_t* sb = scb + ((it / PS) % S) * G::SCB;
+            const size_t sk = (size_t)(it / PS) * 4;
+            for (int i = tid; i < TN; i += NT) gx_cp4(sb + i * 4, Ws + (size_t)min(nb0 + i, N - 1) * srow + sk);
+            for (int i = tid; i < TM; i += NT) { const int m = m0 + i; gx_cp4(sb + TN * 4 + i * 4, Xs + (size_t)(m < M ? m : 0) * srow + sk); }
+        }
+        gx_commit();
+    };
+#pragma unroll
+    for (int i = 0; i < S - 1; i++) { if (i < nit) stage(i); else gx_commit(); }
+    const int ntw = ntile - ((int)(threadIdx.x >> 5) / NWR) * CT;
+#pragma unroll 1
+    for (int it = 0; it < nit; it++) {
+        gx_wait<S - 2>();
+        __syncthreads();
+        if (it + S - 1 < nit && !(abl & 16)) stage(it + S - 1); else gx_commit();
+        if (abl & 1) continue;
+        const uint8_t* base = sm + (it % S) * G::STB;
+        const uint8_t* sb = scb + ((it / PS) % S) * G::SCB;
+        if (PS == 2 && (it & 1)) {
+            if (ntw >= CT) gx2_stage<NWR, NWC, CT, WT, KB, true, LDM, 1>(base, base + G::XOFF, sb, sb + TN * 4, acc, ntw);
+            else gx2_stage<NWR, NWC, CT, WT, KB, false, LDM, 1>(base, base + G::XOFF, sb, sb + TN * 4, acc, ntw);
+        } else {
+            if (ntw >= CT) gx2_stage<NWR, NWC, CT, WT, KB, true, LDM, 0>(base, base + G::XOFF, sb, sb + TN * 4, acc, ntw);
+            else gx2_stage<NWR, NWC, CT, WT, KB, false, LDM, 0>(base, base + G::XOFF, sb, sb + TN * 4, acc, ntw);
+        }
+    }
+    gx_wait<0>();
+    __syncthreads();
+    if (abl & 2) return;
+    // epilogue: one warp token group (8 * CT tokens) at a time through shared memory
+    float* sY = reinterpret_cast<float*>(sm);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wr = warp % NWR, wc = warp / NWR;
+    constexpr int TMH = 8 * CT;
+#pragma unroll 1
+    for (int h = 0; h < NWC; h++) {
+        if (m0 + h * TMH >= M) break;
+        if (wc == h) {
+#pragma unroll
+            for (int w = 0; w < WT; w++)
+#pragma unroll
+                for (int c = 0; c < CT; c++)
+#pragma unroll
+                    for (int hh = 0; hh < 2; hh++)
+#pragma unroll
+                        for (int j = 0; j < 2; j++) sY[(c * 8 + 2 * t + j) * TN + (wr * WT + w) * 16 + g + 8 * hh] = acc[w * CT + c][2 * hh + j] * mm.ws2;
+        }
+        __syncthreads();
+        gx_store_y<TN, TMH, NT>(sY, mm.y, mm.ldy, nb0, m0 + h * TMH, N, M);
+        __syncthreads();
+    }
+}
+#define GXD2(NWR, NWC, CT, WT, KB, S, MINB, LDM) extern "C" __global__ void __launch_bounds__(32 * NWR * NWC, MINB) \
+    gx_dense2_r##NWR##_t##NWC##_c##CT##_w##WT##_k##KB##_s##S##_b##MINB##_l##LDM( \
+        const GxArgs a, const uint8_t* Xq, const uint8_t* Xs, int K, int M, int abl) { PDL_ENTRY \
+        extern __shared__ __align__(16) uint8_t gsm[]; gx_dense2_impl<NWR, NWC, CT, WT, KB, S, LDM>(a, Xq, Xs, K, M, abl, gsm); }
+// see GX2_CFG in src/tc.rs (index = FERRITE_GX2 - 1)
+GXD2(4, 2, 8, 2, 128, 2, 1, 0) GXD2(4, 2, 8, 2, 128, 2, 1, 1)
+GXD2(4, 2, 8, 2, 64, 2, 2, 0) GXD2(4, 2, 8, 2, 64, 2, 2, 1)
+GXD2(4, 2, 8, 2, 64, 3, 1, 1) GXD2(4, 2, 8, 2, 64, 4, 1, 1)
+GXD2(8, 2, 8, 2, 64, 3, 1, 0) GXD2(8, 2, 8, 2, 64, 3, 1, 1)
+GXD2(4, 4, 8, 2, 64, 3, 1, 1) GXD2(8, 1, 8, 2, 64, 3, 1, 1)
 
 // Routed experts, native NVFP4 x NVFP4, prepacked activations. grid (N/128, entries) x 256.
 // GU = 1: gate+up as N = 1024 (rows < 512 gate, >= 512 up), K = 2048; Xq [M][1024], Xs [M][128].
@@ -1333,3 +1569,334 @@ __device__ __forceinline__ void gx_moe_gu_sw_nv4_impl(
 GXMOE_GUSW(1, 4, 2) GXMOE_GUSW(1, 8, 2) GXMOE_GUSW(2, 8, 2)
 
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// pf-dense probe: L2/DRAM -> SM streaming with 1D bulk copies (cp.async.bulk + mbarrier transaction counts), issued by
+// one thread into an S-slot ring of `chunk` bytes. Each CTA reads nit chunks starting at (blockIdx.x * nit) chunks, mod span.
+// ---------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ void gx_mbar_init(uint64_t* b, int n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"((uint32_t)__cvta_generic_to_shared(b)), "r"(n) : "memory");
+}
+__device__ __forceinline__ void gx_mbar_expect(uint64_t* b, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"((uint32_t)__cvta_generic_to_shared(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void gx_bulk(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src), "r"(bytes), "r"((uint32_t)__cvta_generic_to_shared(b)) : "memory");
+}
+__device__ __forceinline__ void gx_mbar_wait(uint64_t* b, uint32_t parity) {
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(b);
+    asm volatile("{\n .reg .pred p;\n W1: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W1;\n}" :: "r"(a), "r"(parity) : "memory");
+}
+extern "C" __global__ void gx_bulk_probe(const uint8_t* __restrict__ src, unsigned long long span, int chunk, int nit, int S, float* out) {
+    extern __shared__ __align__(128) uint8_t bsm[];
+    __shared__ __align__(8) uint64_t bar[8];
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < S; i++) gx_mbar_init(&bar[i], 1);
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    const unsigned long long base = (unsigned long long)blockIdx.x * nit * chunk;
+    for (int i = 0; i < S && i < nit; i++) {
+        gx_mbar_expect(&bar[i], chunk);
+        gx_bulk(bsm + i * chunk, src + (base + (unsigned long long)i * chunk) % span, chunk, &bar[i]);
+    }
+    float acc = 0.f;
+    for (int it = 0; it < nit; it++) {
+        const int sl = it % S;
+        gx_mbar_wait(&bar[sl], (it / S) & 1);
+        acc += (float)bsm[sl * chunk + (it & 127)];
+        const int nx = it + S;
+        if (nx < nit) {
+            gx_mbar_expect(&bar[sl], chunk);
+            gx_bulk(bsm + sl * chunk, src + (base + (unsigned long long)nx * chunk) % span, chunk, &bar[sl]);
+        }
+    }
+    if (acc == 1.2345f) out[0] = acc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// gx_dense3 (pf-dense, 2026-12-15, FERRITE_GX3): MXFP8 dense whose operands are stored "stage-blocked" so that one
+// pipeline stage of a 128-row operand tile is ONE contiguous 8448-byte block, fetched with a single 1D bulk copy
+// (cp.async.bulk + mbarrier transaction count) instead of 16-byte cp.async by every thread. Probe on GB10: bulk copies
+// stream L2 -> SM at ~1.9-2.0 TB/s vs ~1.1 TB/s for the cp.async ring.
+// Block (tile t of 128 rows, stage s of 64 K-bytes) = [128 rows x 64 code bytes, 16-byte chunk c of row r stored at
+// chunk c ^ ((r >> 1) & 3) (conflict-free ldmatrix / 32-bit loads)][128 rows x 2 ue8m0 bytes (k groups 2s, 2s+1)].
+// Weights are re-laid once (gx_blk_w, cached per weight), activations packed straight into it (gx_pack_mx8_blk, same
+// arithmetic as gx_pack_mx8). The mma sequence per output (instruction, k order, operand bytes, selected scale byte) is
+// that of gx_dense_f3 -> bit-identical.
+// ---------------------------------------------------------------------------------------------------------------
+#define GX3_BLK 8448
+__device__ __forceinline__ int gx3_off(int r, int kk) {      // byte of (row r, k byte kk < 64) inside a block
+    return r * 64 + ((((kk >> 4) ^ ((r >> 1) & 3))) << 4) + (kk & 15);
+}
+// W [N][K] e4m3 + Ws [N][K/32] -> blocked; one thread per (row, stage)
+extern "C" __global__ void __launch_bounds__(256) gx_blk_w(const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, int N, int K, uint8_t* __restrict__ out) {
+    const int ns = K >> 6;
+    const size_t gi = (size_t)blockIdx.x * 256 + threadIdx.x;
+    const int row = (int)(gi / ns), s = (int)(gi % ns);
+    if (row >= N) return;
+    const int r = row & 127;
+    uint8_t* blk = out + ((size_t)(row >> 7) * ns + s) * GX3_BLK;
+    const uint8_t* src = W + (size_t)row * K + s * 64;
+#pragma unroll
+    for (int c = 0; c < 4; c++) *reinterpret_cast<uint4*>(blk + gx3_off(r, c * 16)) = *reinterpret_cast<const uint4*>(src + c * 16);
+    const uint8_t* ss = Ws + (size_t)row * (K >> 5) + 2 * s;
+    blk[8192 + 2 * r] = ss[0]; blk[8192 + 2 * r + 1] = ss[1];
+}
+// bf16 [M][ldx] -> blocked MXFP8 (ceil(M/128) tiles; rows >= M written as zero codes / scale 127). One thread per 32-group.
+extern "C" __global__ void __launch_bounds__(256) gx_pack_mx8_blk(const bf16* __restrict__ X, int ldx, int K, int M, uint8_t* __restrict__ Xb) { PDL_ENTRY
+    const int gpr = K >> 5, ns = K >> 6;
+    const size_t gi = (size_t)blockIdx.x * 256 + threadIdx.x;
+    const int m = (int)(gi / gpr), grp = (int)(gi % gpr);
+    const int mpad = (M + 127) & ~127;
+    if (m >= mpad) return;
+    const int s = grp >> 1, r = m & 127, kk = (grp & 1) * 32;
+    uint8_t* blk = Xb + ((size_t)(m >> 7) * ns + s) * GX3_BLK;
+    uint4 q0 = make_uint4(0, 0, 0, 0), q1 = q0;
+    uint32_t sc = 127u;
+    if (m < M) {
+        const bf16* src = X + (size_t)m * ldx + grp * 32;
+        float v[32];
+        float am = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint4 x;
+            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w) : "l"(src + 8 * i));
+            gx_bf2f(x.x, v[8 * i + 0], v[8 * i + 1]);
+            gx_bf2f(x.y, v[8 * i + 2], v[8 * i + 3]);
+            gx_bf2f(x.z, v[8 * i + 4], v[8 * i + 5]);
+            gx_bf2f(x.w, v[8 * i + 6], v[8 * i + 7]);
+        }
+#pragma unroll
+        for (int i = 0; i < 32; i++) am = fmaxf(am, fabsf(v[i]));
+        float inv;
+        sc = gx_ue8m0_from_amax(am, inv);
+        q0.x = gx_cvt_f32x4_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+        q0.y = gx_cvt_f32x4_e4m3x4(v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+        q0.z = gx_cvt_f32x4_e4m3x4(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv);
+        q0.w = gx_cvt_f32x4_e4m3x4(v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+        q1.x = gx_cvt_f32x4_e4m3x4(v[16] * inv, v[17] * inv, v[18] * inv, v[19] * inv);
+        q1.y = gx_cvt_f32x4_e4m3x4(v[20] * inv, v[21] * inv, v[22] * inv, v[23] * inv);
+        q1.z = gx_cvt_f32x4_e4m3x4(v[24] * inv, v[25] * inv, v[26] * inv, v[27] * inv);
+        q1.w = gx_cvt_f32x4_e4m3x4(v[28] * inv, v[29] * inv, v[30] * inv, v[31] * inv);
+    }
+    *reinterpret_cast<uint4*>(blk + gx3_off(r, kk)) = q0;
+    *reinterpret_cast<uint4*>(blk + gx3_off(r, kk + 16)) = q1;
+    blk[8192 + 2 * r + (grp & 1)] = (uint8_t)sc;
+}
+// GDN post (RMSNorm * silu(z)) packed straight into the blocked MXFP8 operand of the mix_out GEMM: hcf_gpost_pack
+// (kernels/hcf.cu) with the blocked addressing (same arithmetic). K = 4096. grid (8, M) x 128.
+extern "C" __global__ void __launch_bounds__(128) gx_gpost_pack_blk(const bf16* __restrict__ ybuf, const bf16* __restrict__ z, const bf16* __restrict__ normw,
+        bf16* __restrict__ gout, uint8_t* __restrict__ xb) { PDL_ENTRY
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int hv = blockIdx.x * 4 + warp, r = blockIdx.y;
+    const size_t off = (size_t)r * 4096 + hv * 128 + lane * 4;
+    const uint2 yr = *reinterpret_cast<const uint2*>(ybuf + off);
+    const float2 y0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.x));
+    const float2 y1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&yr.y));
+    const uint2 zr = *reinterpret_cast<const uint2*>(z + off);
+    const float2 z0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.x));
+    const float2 z1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&zr.y));
+    float yss = y0.x * y0.x + y0.y * y0.y + y1.x * y1.x + y1.y * y1.y;
+    for (int o = 16; o > 0; o >>= 1) yss += __shfl_xor_sync(0xffffffffu, yss, o);
+    const float rinv = rsqrtf(yss / 128.0f + 1e-6f);
+    const uint2 nwr = *reinterpret_cast<const uint2*>(normw + lane * 4);
+    const float2 nw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwr.x));
+    const float2 nw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwr.y));
+    const __nv_bfloat162 o01 = __floats2bfloat162_rn(
+        gx_bfr(gx_bfr(y0.x * rinv) * nw0.x) / (1.0f + __expf(-z0.x)),
+        gx_bfr(gx_bfr(y0.y * rinv) * nw0.y) / (1.0f + __expf(-z0.y)));
+    const __nv_bfloat162 o23 = __floats2bfloat162_rn(
+        gx_bfr(gx_bfr(y1.x * rinv) * nw1.x) / (1.0f + __expf(-z1.x)),
+        gx_bfr(gx_bfr(y1.y * rinv) * nw1.y) / (1.0f + __expf(-z1.y)));
+    uint2 ov; ov.x = *reinterpret_cast<const uint32_t*>(&o01); ov.y = *reinterpret_cast<const uint32_t*>(&o23);
+    if (gout) *reinterpret_cast<uint2*>(gout + off) = ov;
+    float v[4];
+    gx_bf2f(ov.x, v[0], v[1]); gx_bf2f(ov.y, v[2], v[3]);
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+    float inv;
+    const uint32_t sc = gx_ue8m0_from_amax(am, inv);
+    const int col = hv * 128 + lane * 4, s = col >> 6, rr = r & 127;
+    uint8_t* blk = xb + ((size_t)(r >> 7) * 64 + s) * GX3_BLK;
+    *reinterpret_cast<uint32_t*>(blk + gx3_off(rr, col & 63)) = gx_cvt_f32x4_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
+    if ((lane & 7) == 0) blk[8192 + 2 * rr + ((col >> 5) & 1)] = (uint8_t)sc;
+}
+__device__ __forceinline__ uint32_t gx_lds16(const void* p) {
+    unsigned short r; const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ld.shared.u16 %0, [%1];" : "=h"(r) : "r"(a));
+    return (uint32_t)r;
+}
+// one 64-K-byte stage of mma for this warp (2 k steps); Wb/Xb = W / X blocks of this stage in shared memory
+template <int NWR, int NWC, int CT, int WT, bool FULL>
+__device__ __forceinline__ void gx3_stage(const uint8_t* Wb, const uint8_t* Xb, float (*acc)[4], int ntile) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int wr = warp % NWR, wc = warp / NWR;
+    const int wrow0 = wr * 16 * WT;                // first weight row of this warp in the (TN-row) tile
+    uint32_t sfa[WT], sfb[CT];
+#pragma unroll
+    for (int w = 0; w < WT; w++) {
+        const int rw = wrow0 + 16 * w + g + 8 * (t & 1);
+        sfa[w] = 0u;
+        if (t < 2) sfa[w] = gx_lds16(Wb + (rw >> 7) * GX3_BLK + 8192 + 2 * (rw & 127));
+    }
+#pragma unroll
+    for (int c = 0; c < CT; c++) {
+        sfb[c] = 0u;
+        if (t == 0 && (FULL || c < ntile)) sfb[c] = gx_lds16(Xb + 8192 + 2 * (wc * 8 * CT + c * 8 + g));
+    }
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+        uint32_t af[WT][4];
+#pragma unroll
+        for (int w = 0; w < WT; w++) {
+            const int rw = wrow0 + 16 * w + (lane & 7) + 8 * ((lane >> 3) & 1);
+            gx_ldm4(af[w], Wb + (rw >> 7) * GX3_BLK + gx3_off(rw & 127, q * 32 + 16 * (lane >> 4)));
+        }
+#pragma unroll
+        for (int c = 0; c < CT; c += 2) {
+            if (!FULL && c >= ntile) break;
+            uint32_t bb[4];
+            const int tok = wc * 8 * CT + (c + (lane >> 4)) * 8 + (lane & 7);
+            gx_ldm4(bb, Xb + gx3_off(tok, q * 32 + 16 * ((lane >> 3) & 1)));
+#pragma unroll
+            for (int cc = 0; cc < 2; cc++) {
+                if (!FULL && c + cc >= ntile) break;
+#pragma unroll
+                for (int w = 0; w < WT; w++) {
+                    float* ac = acc[w * CT + c + cc];
+                    if (q == 0) gx_mma<3, 0>(ac, af[w][0], af[w][1], af[w][2], af[w][3], bb[2 * cc], bb[2 * cc + 1], sfa[w], sfb[c + cc]);
+                    else gx_mma<3, 1>(ac, af[w][0], af[w][1], af[w][2], af[w][3], bb[2 * cc], bb[2 * cc + 1], sfa[w], sfb[c + cc]);
+                }
+            }
+        }
+    }
+}
+// grid (ceil(M/128), sum of N tiles) x 32*NWR*NWC; TM must be 128 (one X block per stage), TN = 128 * NWB
+__device__ __forceinline__ void gx_mbar_arrive(uint64_t* b) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"((uint32_t)__cvta_generic_to_shared(b)) : "memory");
+}
+// EB: slot release through an "empty" mbarrier (one arrive per warp) instead of a CTA barrier per stage
+template <int NWR, int NWC, int CT, int WT, int S, bool EB = false>
+__device__ __forceinline__ void gx_dense3_impl(const GxArgs& a, const uint8_t* __restrict__ Xb, int K, int M, int abl, uint8_t* sm) {
+    constexpr int TN = 16 * NWR * WT, TM = 8 * CT * NWC, NT = 32 * NWR * NWC, NWB = TN / 128;
+    static_assert(TM == 128 && TN % 128 == 0, "gx_dense3 tile");
+    constexpr int STB = (NWB + 1) * GX3_BLK;
+    __shared__ __align__(8) uint64_t full[S];
+    __shared__ __align__(8) uint64_t empty[S];
+    int mi = 0, bxm, byn;
+    gx_swizzle(bxm, byn, (abl >> 8) & 0xff);
+    while (mi + 1 < a.nmat && byn >= a.m[mi + 1].b0) mi++;
+    const GxMat& mm = a.m[mi];
+    const int N = mm.n, tid = threadIdx.x;
+    const int nb0 = (byn - mm.b0) * TN, m0 = bxm * TM;
+    const int nit = K >> 6;
+    const int ntile = min(CT * NWC, (M - m0 + 7) / 8);
+    const uint8_t* wsrc = mm.w + (size_t)(nb0 >> 7) * nit * GX3_BLK;
+    const uint8_t* xsrc = Xb + (size_t)bxm * nit * GX3_BLK;
+    if (tid == 0) {
+        for (int i = 0; i < S; i++) { gx_mbar_init(&full[i], 1); gx_mbar_init(&empty[i], NT / 32); }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+    auto issue = [&](int st) {
+        const int sl = st % S;
+        uint8_t* dst = sm + sl * STB;
+        gx_mbar_expect(&full[sl], STB);
+#pragma unroll
+        for (int j = 0; j < NWB; j++) gx_bulk(dst + j * GX3_BLK, wsrc + ((size_t)j * nit + st) * GX3_BLK, GX3_BLK, &full[sl]);
+        gx_bulk(dst + NWB * GX3_BLK, xsrc + (size_t)st * GX3_BLK, GX3_BLK, &full[sl]);
+    };
+    if (tid == 0) for (int i = 0; i < S && i < nit; i++) issue(i);
+    float acc[WT * CT][4];
+#pragma unroll
+    for (int c = 0; c < WT * CT; c++) { acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.f; }
+    const int ntw = ntile - ((int)(threadIdx.x >> 5) / NWR) * CT;
+#pragma unroll 1
+    for (int it = 0; it < nit; it++) {
+        const int sl = it % S;
+        gx_mbar_wait(&full[sl], (it / S) & 1);
+        const uint8_t* base = sm + sl * STB;
+        if (!(abl & 1)) {
+            if (ntw >= CT) gx3_stage<NWR, NWC, CT, WT, true>(base, base + NWB * GX3_BLK, acc, ntw);
+            else gx3_stage<NWR, NWC, CT, WT, false>(base, base + NWB * GX3_BLK, acc, ntw);
+        }
+        if (EB) {
+            __syncwarp();
+            if ((tid & 31) == 0) gx_mbar_arrive(&empty[sl]);
+            if (tid == 0 && it + S < nit) { gx_mbar_wait(&empty[sl], (it / S) & 1); issue(it + S); }
+        } else {
+            __syncthreads();
+            if (tid == 0 && it + S < nit) issue(abl & 16 ? (it % S) : it + S);
+        }
+    }
+    if (EB) __syncthreads();
+    // dependents are released only now: launched at entry, their waiting CTAs would take the second CTA slot of the SMs
+    PDL_LAUNCH;
+    if (abl & 2) return;
+    float* sY = reinterpret_cast<float*>(sm);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, wr = warp % NWR, wc = warp / NWR;
+    constexpr int TMH = 8 * CT;
+    if (mm.ldy < 0 && nb0 + TN <= N && ((-mm.ldy) & 7) == 0 && !(abl & 4)) {
+        // bf16 output: round in registers (same __float2bfloat16_rn of acc * ws2 as the f32 staging path), stage bf16 rows
+        // of TN + 8 elements, 16-byte stores
+        constexpr int TNP = TN + 8;
+        bf16* sB = reinterpret_cast<bf16*>(sm);
+        bf16* Y = reinterpret_cast<bf16*>(mm.y);
+        const int ld = -mm.ldy;
+#pragma unroll 1
+        for (int h = 0; h < NWC; h++) {
+            if (m0 + h * TMH >= M) break;
+            if (wc == h) {
+#pragma unroll
+                for (int w = 0; w < WT; w++)
+#pragma unroll
+                    for (int c = 0; c < CT; c++)
+#pragma unroll
+                        for (int hh = 0; hh < 2; hh++)
+#pragma unroll
+                            for (int j = 0; j < 2; j++) sB[(c * 8 + 2 * t + j) * TNP + (wr * WT + w) * 16 + g + 8 * hh] = __float2bfloat16_rn(acc[w * CT + c][2 * hh + j] * mm.ws2);
+            }
+            __syncthreads();
+            for (int i = tid; i < TMH * (TN / 8); i += NT) {
+                const int lm = i / (TN / 8), c8 = i % (TN / 8), m = m0 + h * TMH + lm;
+                if (m < M) *reinterpret_cast<uint4*>(Y + (size_t)m * ld + nb0 + c8 * 8) = *reinterpret_cast<const uint4*>(sB + lm * TNP + c8 * 8);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+#pragma unroll 1
+    for (int h = 0; h < NWC; h++) {
+        if (m0 + h * TMH >= M) break;
+        if (wc == h) {
+#pragma unroll
+            for (int w = 0; w < WT; w++)
+#pragma unroll
+                for (int c = 0; c < CT; c++)
+#pragma unroll
+                    for (int hh = 0; hh < 2; hh++)
+#pragma unroll
+                        for (int j = 0; j < 2; j++) sY[(c * 8 + 2 * t + j) * TN + (wr * WT + w) * 16 + g + 8 * hh] = acc[w * CT + c][2 * hh + j] * mm.ws2;
+        }
+        __syncthreads();
+        gx_store_y<TN, TMH, NT>(sY, mm.y, mm.ldy, nb0, m0 + h * TMH, N, M);
+        __syncthreads();
+    }
+}
+#define GXD3(NWR, NWC, CT, WT, S, MINB) extern "C" __global__ void __launch_bounds__(32 * NWR * NWC, MINB) \
+    gx_dense3_r##NWR##_t##NWC##_c##CT##_w##WT##_s##S##_b##MINB( \
+        const GxArgs a, const uint8_t* Xb, int K, int M, int abl) { PDL_WAIT; \
+        extern __shared__ __align__(128) uint8_t gsm[]; gx_dense3_impl<NWR, NWC, CT, WT, S>(a, Xb, K, M, abl, gsm); }
+#define GXD3E(NWR, NWC, CT, WT, S, MINB) extern "C" __global__ void __launch_bounds__(32 * NWR * NWC, MINB) \
+    gx_dense3_r##NWR##_t##NWC##_c##CT##_w##WT##_s##S##_b##MINB##_e( \
+        const GxArgs a, const uint8_t* Xb, int K, int M, int abl) { PDL_WAIT; \
+        extern __shared__ __align__(128) uint8_t gsm[]; gx_dense3_impl<NWR, NWC, CT, WT, S, true>(a, Xb, K, M, abl, gsm); }
+// see GX3_CFG in src/tc.rs
+GXD3(4, 2, 8, 2, 4, 1) GXD3(4, 2, 8, 2, 5, 1) GXD3(4, 2, 8, 2, 2, 2) GXD3(8, 2, 8, 2, 3, 1) GXD3(4, 2, 8, 2, 3, 1) GXD3(8, 2, 8, 2, 2, 1)
+GXD3(2, 2, 8, 4, 2, 2) GXD3(4, 2, 8, 4, 3, 1) GXD3(4, 2, 8, 4, 2, 1) GXD3(2, 2, 8, 4, 3, 2)
+GXD3E(4, 2, 8, 2, 2, 2) GXD3E(4, 2, 8, 2, 4, 1) GXD3E(2, 2, 8, 4, 2, 2)

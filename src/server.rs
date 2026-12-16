@@ -46,6 +46,22 @@ impl Engine for EchoEngine {
 
 pub struct Server { pub tok: Arc<Tokenizer>, pub engine: Arc<dyn Engine>, pub model: String, pub eos: Vec<u32>, pub think_end: Option<u32> }
 
+impl Server {
+    /// Generated tokens that are not rendered into `content` / `text` when the request keeps the OpenAI default
+    /// `skip_special_tokens: true`: the tokenizer's special tokens (end-of-turn `<|im_end|>`, `<|endoftext|>`, `<|im_start|>`,
+    /// vision/audio pads, reserved ids) except the markup the server parses out of the text itself (`<think>`, `</think>`,
+    /// `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`). Without `ignore_eos` the end-of-turn tokens stop
+    /// generation before they are rendered, so this only shows with `ignore_eos` (or a model that emits a stray control token).
+    fn hidden_ids(&self, body: &Json) -> Vec<u32> {
+        if !body.get("skip_special_tokens").and_then(|x| x.as_bool()).unwrap_or(true) { return vec![]; }
+        let keep: Vec<u32> = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]
+            .iter().filter_map(|t| self.tok.id(t)).collect();
+        let mut v: Vec<u32> = self.tok.special_ids.iter().copied().filter(|t| !keep.contains(t)).collect();
+        for &e in &self.eos { if !v.contains(&e) && !keep.contains(&e) { v.push(e); } }
+        v
+    }
+}
+
 /// Incremental detokenizer: holds back an incomplete UTF-8 tail instead of emitting U+FFFD.
 pub struct Detok { pend: Vec<u8> }
 impl Detok {
@@ -186,10 +202,12 @@ impl Server {
             write!(w, "{}", chunk(obj(vec![("role", s("assistant"))]), Json::Null, vec![]))?; w.flush()?;
         }
         let eos = if ignore_eos { vec![] } else { self.eos.clone() };
+        let hidden = self.hidden_ids(&body);
         let res = self.engine.generate(&g, &mut |t| {
             if eos.contains(&t) { finish = "stop"; return false; }
             n += 1;
             if return_token_ids { out_ids.push(Json::Int(t as i64)); }
+            if hidden.contains(&t) { return n < g.max_tokens; }
             if in_think && Some(t) == think_end {
                 let tail = det.flush();
                 if stream && !tail.is_empty() {
@@ -418,9 +436,11 @@ impl Server {
             let mut det = Detok::new();
             let mut ngen = 0usize;
             let mut finish = if sc.finish.is_empty() { "length" } else { sc.finish };
+            let hidden = self.hidden_ids(&body);
             for &(t, ..) in &sc.gen {
                 ngen += 1;
                 if !ignore_eos && self.eos.contains(&t) { break; }
+                if hidden.contains(&t) { continue; }
                 gen_text += &scan.push(&det.push(&self.tok.decode_bytes(&[t])));
                 if scan.hit { finish = "stop"; break; }
             }
@@ -493,9 +513,11 @@ impl Server {
         let mut text = if echo && !stream { ptext() } else { String::new() };
         let mut n = 0usize; let mut finish = "length"; let mut io_err = None;
         let eos = g.stop_ids.clone();
+        let hidden = self.hidden_ids(&body);
         let res = if max_tokens == 0 { Ok(GenStats::default()) } else { self.engine.generate(&g, &mut |t| {
             if eos.contains(&t) { finish = "stop"; return false; }
             n += 1;
+            if hidden.contains(&t) { return n < max_tokens; }
             let piece = scan.push(&det.push(&self.tok.decode_bytes(&[t])));
             if !piece.is_empty() {
                 text += &piece;
