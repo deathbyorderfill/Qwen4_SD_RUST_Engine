@@ -745,6 +745,16 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     let verify = spec || prefix;
     let mut cached: Vec<Option<Vec<u32>>> = vec![None; nslot];
     let mut cached_salt: Vec<u64> = vec![0; nslot];
+    // Lab (FERRITE_XSNAP=K): K extra resume points per slot, taken every `xstride` prompt tokens, so a request that
+    // shares only part of an earlier prompt (a branch, a rewind, an edited history, a warm-up) resumes from the
+    // deepest point both still share. xs[slot] = (prefix length, snapshot index); xtok[slot] = the slot's last prompt.
+    let xk = crate::model::xsnap();
+    let xstride = env_usize("FERRITE_XSNAP_STRIDE", 4096).max(64);
+    let mut xs: Vec<Vec<(usize, usize)>> = vec![vec![]; nslot];
+    let mut xtok: Vec<Vec<u32>> = vec![vec![]; nslot];
+    let mut xsalt: Vec<u64> = vec![0; nslot];
+    let (mut xhit, mut xhit_tok) = (0u64, 0u64);
+    if xk > 0 { eprintln!("ferrite: lab multi-snapshot on ({xk} per slot, every {xstride} tokens)"); }
     let mut used = vec![0u64; nslot]; let mut tick = 0u64; let (mut nhit, mut nhit_tok) = (0u64, 0u64);
     eprintln!("ferrite: prefix cache {}", if prefix { "on" } else { "off" });
     let mut queue: std::collections::VecDeque<Job> = Default::default();
@@ -791,6 +801,24 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
     macro_rules! trflush { () => { if let Some(f) = strace.as_mut() { use std::io::Write; let _ = f.flush(); } } }
     let ms_of = |t: Instant| t.saturating_duration_since(t_epoch).as_secs_f64() * 1e3;
     loop {
+        if xk > 0 {
+            for si in 0..nslot {
+                let Some(q) = slots[si].as_ref() else { continue };
+                let (at, n) = (q.next, q.job.r.prompt.len());
+                if at == 0 || at + 1 >= n || at % xstride != 0 || at <= q.cached || xs[si].iter().any(|x| x.0 == at) { continue; }
+                // A free index, else drop one: the shallowest point that is not on the coarse (8x) grid, else the shallowest.
+                let j = match (0..xk).find(|j| !xs[si].iter().any(|x| x.1 == *j)) {
+                    Some(j) => j,
+                    None => {
+                        let pick = xs[si].iter().enumerate().filter(|(_, x)| x.0 % (8 * xstride) != 0).min_by_key(|(_, x)| x.0).map(|(i, _)| i)
+                            .unwrap_or_else(|| xs[si].iter().enumerate().min_by_key(|(_, x)| x.0).map(|(i, _)| i).unwrap());
+                        xs[si].remove(pick).1
+                    }
+                };
+                m.snapshot_slot_x(si, j, true)?;
+                xs[si].push((at, j));
+            }
+        }
         if slots.iter().all(|s| s.is_none()) && queue.is_empty() {
             trflush!();
             match rx.recv() { Ok(j) => queue.push_back(j), Err(_) => return Ok(()) }
@@ -822,9 +850,27 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
                     }
                 }
             }
-            let (si, hit) = match best { Some(b) => b, None => ((0..nslot).filter(|&i| slots[i].is_none()).min_by_key(|&i| used[i]).unwrap(), 0) };
+            // Lab: a deeper shared point among the extra snapshots of any free slot?
+            let mut xbest: Option<(usize, usize, usize)> = None; // (slot, length, snapshot index)
+            if prefix && xk > 0 {
+                for sj in 0..nslot {
+                    if slots[sj].is_some() || xs[sj].is_empty() || xsalt[sj] != job.r.salt { continue; }
+                    let l = p.iter().zip(xtok[sj].iter()).take_while(|(a, b)| a == b).count();
+                    for &(len, j) in &xs[sj] {
+                        if len <= l && len < p.len() && len > best.map(|b| b.1).unwrap_or(0) && xbest.map(|b| len > b.1).unwrap_or(true) { xbest = Some((sj, len, j)); }
+                    }
+                }
+            }
+            let (si, hit) = match (xbest, best) { (Some(x), _) => (x.0, x.1), (None, Some(b)) => b, (None, None) => ((0..nslot).filter(|&i| slots[i].is_none()).min_by_key(|&i| used[i]).unwrap(), 0) };
             tick += 1; used[si] = tick;
-            if hit > 0 { m.snapshot_slot(si, false)?; nhit += 1; nhit_tok += hit as u64; } else { m.reset_slot(si)?; cached[si] = None; }
+            if let Some((_, len, j)) = xbest { m.snapshot_slot_x(si, j, false)?; cached[si] = None; xhit += 1; xhit_tok += len as u64; }
+            else if hit > 0 { m.snapshot_slot(si, false)?; nhit += 1; nhit_tok += hit as u64; } else { m.reset_slot(si)?; cached[si] = None; }
+            if xk > 0 {
+                // Resume points deeper than what the new prompt shares with the old one are about to be overwritten.
+                let l = if xsalt[si] == job.r.salt { p.iter().zip(xtok[si].iter()).take_while(|(a, b)| a == b).count() } else { 0 };
+                xs[si].retain(|x| x.0 <= l);
+                xtok[si] = p.clone(); xsalt[si] = job.r.salt;
+            }
             let seed = job.r.seed.unwrap_or(0x9E3779B97F4A7C15 ^ (job.t0.elapsed().as_nanos() as u64) ^ ((si as u64) << 32)) | 1;
             let toks = job.r.prompt.clone();
             if let Ok(f) = std::env::var("FERRITE_DUMP_PROMPT") {
@@ -1149,6 +1195,11 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             if alt_tail1 && alt_now && !alt_skip_pre && q.next + take == n {
                 take -= 1;
                 if take == 0 { continue; }
+            }
+            if xk > 0 {
+                // End this pass exactly on the next resume point, so the state there can be saved.
+                let c = (q.next / xstride + 1) * xstride;
+                if c + 1 < n && q.next + take > c { take = c - q.next; }
             }
             if prefix && !has_dec && q.next + take == n && rows.len() + take > vcap {
                 take = take.saturating_sub(1);
@@ -1546,7 +1597,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
         }
         if tlog.elapsed().as_secs_f64() > 30.0 {
             let live = slots.iter().filter(|s| s.is_some()).count();
-            eprintln!("ferrite: prefix hits {nhit} ({nhit_tok} tokens)");
+            eprintln!("ferrite: prefix hits {nhit} ({nhit_tok} tokens), lab partial hits {xhit} ({xhit_tok} tokens)");
             eprintln!("ferrite: {npass} passes, {nrows} rows, {nemit} tokens out ({:.0} tok/s), {:.1} ms/pass, {:.0} rows/s, live {live}, queued {}, rows past 2051 {}",
                       nemit as f64 / tlog.elapsed().as_secs_f64(), tpass * 1e3 / npass.max(1) as f64, nrows as f64 / tpass.max(1e-9), queue.len(), m.bat.as_ref().unwrap().long_rows);
             if let Some(r) = m.prof_report() { eprintln!("ferrite: {r}"); }

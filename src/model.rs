@@ -12,6 +12,8 @@ use std::time::Instant;
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 pub const D: usize = 2048;
 pub const SD: usize = 8192;
+/// Lab: extra snapshots kept per slot (FERRITE_XSNAP, default 0 = one resume point per slot as before).
+pub fn xsnap() -> usize { std::env::var("FERRITE_XSNAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0) }
 const HC_R: usize = 256;
 const HC_DN: usize = 260;
 pub const NL: usize = 40;
@@ -825,6 +827,7 @@ impl Model {
         };
         if maxpos % 4 != 0 { return Err("maxpos must be a multiple of 4".into()); }
         let z = |n: usize| -> R<DBuf> { let b = DBuf::new(n)?; b.zero()?; Ok(b) };
+        let nsn = nslot * (1 + xsnap());
         let mut ls = Vec::with_capacity(self.vl.len());
         let nvl = self.vl.len();
         for l in self.vl.iter().map(|&w| &self.layers[w]) {
@@ -833,8 +836,8 @@ impl Model {
                     conv: Some(z(nslot * 3 * SD * 2)?),
                     st: Some(z(nslot * GDN_NV * 128 * 128 * st_bytes)?),
                     kc: None, vc: None, ikc: None, pooled: None,
-                    snap_conv: Some(z(nslot * 3 * SD * 2)?),
-                    snap_st: Some(z(nslot * GDN_NV * 128 * 128 * st_bytes)?),
+                    snap_conv: Some(z(nsn * 3 * SD * 2)?),
+                    snap_st: Some(z(nsn * GDN_NV * 128 * 128 * st_bytes)?),
                 },
                 Mix::Attn { .. } => LayerSlots {
                     conv: None, st: None,
@@ -925,7 +928,7 @@ impl Model {
             }
         }
         let tails = z(nslot * 9 * SD * 2)?;
-        let snap_tails = z(nslot * 9 * SD * 2)?;
+        let snap_tails = z(nsn * 9 * SD * 2)?;
         let mls = if self.mtp.is_some() {
             Some(LayerSlots {
                 conv: None, st: None,
@@ -1005,7 +1008,7 @@ impl Model {
             h2_self: env_bool("FERRITE_HEAD2_SELF", crate::tc::rowinv()),
             prof: std::env::var("FERRITE_PROF").ok().map(|_| std::cell::RefCell::new((Instant::now(), vec![], 0))),
             last_seg: vec![], last_toks: vec![], pre_hist: vec![], last_verify: false,
-            snap_tails, snap_hist: vec![[EOS, EOS]; nslot], mls, tc,
+            snap_tails, snap_hist: vec![[EOS, EOS]; nsn], mls, tc,
             ent: z((MOE_NE + mm * MOE_TOPK / 16 + 1) * 12)?, nexp: z(16)?, prs: z(mm * MOE_TOPK * 4)?,
             graphs: if use_graph { Some(Default::default()) } else { None },
             tgraphs: if use_graph { Some(Default::default()) } else { None },
@@ -1101,21 +1104,30 @@ impl Model {
         Ok(())
     }
 
-    pub fn snapshot_slot(&mut self, slot: usize, save: bool) -> R<()> {
+    pub fn snapshot_slot(&mut self, slot: usize, save: bool) -> R<()> { self.snapshot_at(slot, slot, save) }
+
+    /// Extra snapshot `j` of a slot (lab: several resume points per slot). Index space after the nslot main ones.
+    pub fn snapshot_slot_x(&mut self, slot: usize, j: usize, save: bool) -> R<()> {
+        let n = self.bat.as_ref().ok_or("batch not enabled")?.nslot;
+        self.snapshot_at(slot, n + slot * xsnap() + j, save)
+    }
+
+    fn snapshot_at(&mut self, slot: usize, sidx: usize, save: bool) -> R<()> {
         if save { self.flush_pend_gdn(None)?; }
         let bt = self.bat.as_mut().ok_or("batch not enabled")?;
         if !save { bt.pend_gdn[slot] = (0, 0); bt.slot_clean[slot] = false; }
-        let cp = |live: &DBuf, snap: &DBuf, off: usize, n: usize| -> R<()> {
-            let (src, dst) = if save { (live.ptr, snap.ptr) } else { (snap.ptr, live.ptr) };
-            Ok(cuda::copy_d2d(dst + off as u64, src + off as u64, n, &self.s)?)
+        let cp = |live: &DBuf, snap: &DBuf, unit: usize| -> R<()> {
+            let (lo, so) = ((slot * unit) as u64, (sidx * unit) as u64);
+            let (src, dst) = if save { (live.ptr + lo, snap.ptr + so) } else { (snap.ptr + so, live.ptr + lo) };
+            Ok(cuda::copy_d2d(dst, src, unit, &self.s)?)
         };
         let stb = bt.st_bytes;
         for l in &bt.ls {
-            if let (Some(c), Some(sc)) = (&l.conv, &l.snap_conv) { cp(c, sc, slot * 3 * SD * 2, 3 * SD * 2)?; }
-            if let (Some(st), Some(ss)) = (&l.st, &l.snap_st) { cp(st, ss, slot * GDN_NV * 128 * 128 * stb, GDN_NV * 128 * 128 * stb)?; }
+            if let (Some(c), Some(sc)) = (&l.conv, &l.snap_conv) { cp(c, sc, 3 * SD * 2)?; }
+            if let (Some(st), Some(ss)) = (&l.st, &l.snap_st) { cp(st, ss, GDN_NV * 128 * 128 * stb)?; }
         }
-        cp(&bt.tails, &bt.snap_tails, slot * 9 * SD * 2, 9 * SD * 2)?;
-        if save { bt.snap_hist[slot] = bt.hist[slot]; } else { bt.hist[slot] = bt.snap_hist[slot]; }
+        cp(&bt.tails, &bt.snap_tails, 9 * SD * 2)?;
+        if save { bt.snap_hist[sidx] = bt.hist[slot]; } else { bt.hist[slot] = bt.snap_hist[sidx]; }
         Ok(())
     }
 
