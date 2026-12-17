@@ -1104,16 +1104,21 @@ impl Model {
         Ok(())
     }
 
-    pub fn snapshot_slot(&mut self, slot: usize, save: bool) -> R<()> { self.snapshot_at(slot, slot, save) }
+    pub fn snapshot_slot(&mut self, slot: usize, save: bool) -> R<()> { self.snapshot_at(slot, slot, save, false) }
 
     /// Extra snapshot `j` of a slot (lab: several resume points per slot). Index space after the nslot main ones.
     pub fn snapshot_slot_x(&mut self, slot: usize, j: usize, save: bool) -> R<()> {
         let n = self.bat.as_ref().ok_or("batch not enabled")?.nslot;
-        self.snapshot_at(slot, n + slot * xsnap() + j, save)
+        self.snapshot_at(slot, n + slot * xsnap() + j, save, true)
     }
 
-    fn snapshot_at(&mut self, slot: usize, sidx: usize, save: bool) -> R<()> {
-        if save { self.flush_pend_gdn(None)?; }
+    fn snapshot_at(&mut self, slot: usize, sidx: usize, save: bool, only: bool) -> R<()> {
+        if save {
+            // An extra snapshot is taken between passes, while other slots may be mid-decode: their deferred updates must
+            // stay deferred (flushing them early changes their rounding path, and with it their output).
+            if only { let n = self.bat.as_ref().ok_or("batch not enabled")?.nslot; let keep: Vec<bool> = (0..n).map(|i| i != slot).collect(); self.flush_pend_gdn(Some(&keep))?; }
+            else { self.flush_pend_gdn(None)?; }
+        }
         let bt = self.bat.as_mut().ok_or("batch not enabled")?;
         if !save { bt.pend_gdn[slot] = (0, 0); bt.slot_clean[slot] = false; }
         let cp = |live: &DBuf, snap: &DBuf, unit: usize| -> R<()> {
